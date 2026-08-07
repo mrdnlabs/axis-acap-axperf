@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Axperf.Server</RootNamespace>
+    <AssemblyName>axperf-server</AssemblyName>
+
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <!-- Extract managed assemblies too (not just native libs).
+         Microsoft.Win32.TaskScheduler's static type initializer reads
+         from the assembly file; without this, it throws on first use. -->
+    <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>embedded</DebugType>
+    <!-- InvariantGlobalization=true breaks Microsoft.Win32.TaskScheduler's
+         static type initializer (Trigger).  Leave default (full ICU). -->
+    <InvariantGlobalization>false</InvariantGlobalization>
+
+    <Version>0.1.0</Version>
+    <AssemblyTitle>axperf-server</AssemblyTitle>
+    <Company>MRDN Labs</Company>
+    <Product>axperf</Product>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+    <PackageReference Include="TaskScheduler" Version="2.11.0" />
+  </ItemGroup>
+
+  <!-- Embed iperf3 client + axperf .eap files as resources.
+       Bootstrap extracts them at first launch into %LOCALAPPDATA%\axperf\bin and \eap. -->
+  <ItemGroup>
+    <EmbeddedResource Include="Resources\**\*">
+      <LogicalName>axperf-resources/%(RecursiveDir)%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+
+</Project>

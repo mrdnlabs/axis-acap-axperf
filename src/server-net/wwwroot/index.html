@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>axperf</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div class="app">
+
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand__mark" aria-hidden="true"></span>
+        <span class="brand__name">axperf</span>
+        <span class="brand__tag">v0.3.1 · :5202</span>
+      </div>
+      <nav class="crumbs" id="crumbs"></nav>
+      <div class="topbar__right">
+        <span class="dot" aria-hidden="true"></span>
+        <span>ACS host · WIN-ACS-01</span>
+        <button class="btn btn--ghost" id="settings-toggle">Settings</button>
+        <button class="btn btn--ghost" id="tweaks-toggle">Tweaks</button>
+      </div>
+    </header>
+
+    <div class="runstrip" id="runstrip"></div>
+
+    <!-- =========================== DASHBOARD =========================== -->
+    <main id="view-dashboard" class="view is-active">
+
+      <div class="toolbar">
+        <div class="toolbar__left">
+          <button class="btn btn--primary" id="btn-add-camera">+ Add camera</button>
+          <button class="btn" id="btn-run-all"   title="Run the default profile against every healthy camera">Run all</button>
+          <button class="btn" id="btn-refresh-all">Refresh</button>
+          <button class="btn" id="open-detail-demo">Open last run</button>
+        </div>
+        <div class="toolbar__right">
+          <div class="search-wrap">
+            <input class="input input--search" id="search" placeholder="filter cameras…"
+                   autocomplete="off" autocorrect="off" autocapitalize="off"
+                   spellcheck="false" name="filter-cameras-noautofill" />
+          </div>
+        </div>
+      </div>
+
+      <section class="section">
+        <header class="section__head">
+          <h2 class="section__title">Throughput · TCP forward</h2>
+          <span class="section__meta" id="chart-meta"></span>
+        </header>
+        <div class="chart" id="timeline"></div>
+      </section>
+
+      <section class="section" style="padding:0;border-bottom:0">
+        <header class="section__head" style="padding:var(--s-5);margin-bottom:0;border-bottom:1px solid var(--rule)">
+          <h2 class="section__title">Cameras</h2>
+          <span class="section__meta">click a card to scope chart + history</span>
+        </header>
+        <div class="grid" id="cams"></div>
+      </section>
+
+      <section class="section" style="padding:0">
+        <header class="section__head" style="padding:var(--s-5);margin-bottom:0;border-bottom:1px solid var(--rule)">
+          <h2 class="section__title">Run history</h2>
+          <span class="section__meta" id="history-meta"></span>
+        </header>
+        <div id="history"></div>
+      </section>
+
+      <div class="compare-bar" id="compare-bar">
+        <div>
+          <span class="compare-bar__count" id="compare-count">0</span>
+          <span style="color:var(--fg-2)"> of 2 runs selected — tick the checkbox in the leftmost
+          column on two run rows to diff their per-leg metrics</span>
+        </div>
+        <div style="display:flex;gap:var(--s-2)">
+          <button class="btn" id="compare-clear">Clear</button>
+          <button class="btn btn--primary" id="compare-btn">Compare 2 →</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- =========================== COMPARE =========================== -->
+    <main id="view-compare" class="view">
+      <div style="padding:var(--s-3) var(--s-5);border-bottom:1px solid var(--rule);background:var(--bg-0)">
+        <button class="btn btn--ghost" id="back-from-compare">← Back to dashboard</button>
+      </div>
+      <div class="cmp-head" id="cmp-head"></div>
+      <div class="cmp-body" id="cmp-body"></div>
+    </main>
+
+    <!-- =========================== SETTINGS =========================== -->
+    <main id="view-settings" class="view">
+      <div style="padding:var(--s-3) var(--s-5);border-bottom:1px solid var(--rule);background:var(--bg-0);display:flex;justify-content:space-between;align-items:center">
+        <button class="btn btn--ghost" id="back-from-settings">← Back to dashboard</button>
+        <span class="section__meta" id="settings-status"></span>
+      </div>
+
+      <div class="settings">
+        <section class="settings__section">
+          <h2 class="settings__title">Run defaults</h2>
+          <p class="settings__hint">Applied to manually-triggered tests and to schedules without an explicit override.</p>
+
+          <div class="field-row">
+            <label class="field" style="flex:0 0 220px">
+              <span class="field__label">Default iperf3 port</span>
+              <input class="input" id="set-port" type="number" min="1024" max="65535" />
+            </label>
+            <label class="field" style="flex:0 0 220px">
+              <span class="field__label">Default UDP bitrate</span>
+              <input class="input" id="set-bitrate" placeholder="8M" />
+            </label>
+            <label class="field" style="flex:1">
+              <span class="field__label">Default profile</span>
+              <select class="input" id="set-profile">
+                <option value="quick">Quick (~30 s)</option>
+                <option value="standard">Standard (~3 min)</option>
+                <option value="thorough">Thorough (~8 min)</option>
+              </select>
+            </label>
+          </div>
+        </section>
+
+        <section class="settings__section">
+          <h2 class="settings__title">Reports</h2>
+          <p class="settings__hint">CLI mode (<code>axperf-server.exe --camera ... --profile ...</code>) writes here when <code>--out</code> is omitted.</p>
+
+          <label class="field">
+            <span class="field__label">Default output directory</span>
+            <input class="input" id="set-out" placeholder="(blank — falls back to current directory)" />
+          </label>
+        </section>
+
+        <section class="settings__section">
+          <h2 class="settings__title">Security</h2>
+          <p class="settings__hint">The Add Camera dialog defaults to this value; per-device overrides persist.</p>
+
+          <label class="check" style="margin-top:var(--s-3)">
+            <input type="checkbox" id="set-trust-all">
+            <span>Trust self-signed certificates by default</span>
+          </label>
+        </section>
+
+        <section class="settings__section">
+          <h2 class="settings__title">Test profiles</h2>
+          <p class="settings__hint">Built-ins ship with the app. Custom profiles you create here are picked up by the
+          camera <code>···</code> menu and the Schedules dialog.</p>
+
+          <div class="profiles-list" id="profiles-list">
+            <div class="modal__empty">loading…</div>
+          </div>
+
+          <div style="display:flex;justify-content:flex-end;margin-top:var(--s-2)">
+            <button class="btn btn--primary" id="profile-new">+ New custom profile</button>
+          </div>
+        </section>
+
+        <section class="settings__section">
+          <h2 class="settings__title">Paths</h2>
+          <p class="settings__hint">Where axperf-server keeps its state. Read-only.</p>
+
+          <div class="settings__readout">
+            <div class="settings__row"><span class="settings__row-k">registry</span><span class="settings__row-v" id="set-path-registry">…</span></div>
+            <div class="settings__row"><span class="settings__row-k">history</span><span class="settings__row-v" id="set-path-history">…</span></div>
+            <div class="settings__row"><span class="settings__row-k">bundled binaries</span><span class="settings__row-v" id="set-path-bin">…</span></div>
+          </div>
+        </section>
+
+        <div class="settings__actions">
+          <button class="btn" id="set-revert">Revert</button>
+          <button class="btn btn--primary" id="set-save">Save settings</button>
+        </div>
+        <div class="err-msg" id="set-err"></div>
+      </div>
+    </main>
+
+    <!-- =========================== RUN DETAIL =========================== -->
+    <main id="view-detail" class="view">
+      <div style="padding:var(--s-3) var(--s-5);border-bottom:1px solid var(--rule);background:var(--bg-0)">
+        <button class="btn btn--ghost" id="back-to-dash">← Back to dashboard</button>
+      </div>
+      <div class="detail-head" id="detail-head"></div>
+      <div class="legs" id="detail-legs"></div>
+      <div class="json" id="detail-json">
+        <div class="json__head" id="json-toggle">
+          <span class="json__head-title">Raw iperf3 -J output</span>
+          <span class="json__head-meta" id="detail-json-meta"></span>
+        </div>
+        <pre class="json__body" id="detail-json-body"></pre>
+      </div>
+    </main>
+
+    <!-- Datalist used by the run-detail tag input.  Options are populated by
+         app.js from the union of existing tags + a small default set. -->
+    <datalist id="tag-suggestions"></datalist>
+
+    <!-- =========================== ADD CAMERA MODAL =========================== -->
+    <div class="modal-back" id="add-modal" hidden>
+      <div class="modal" role="dialog" aria-labelledby="add-modal-title">
+        <header class="modal__head">
+          <h2 class="modal__title" id="add-modal-title">Add camera</h2>
+          <button class="btn btn--ghost" data-modal-close="add-modal" aria-label="Close">×</button>
+        </header>
+
+        <form class="modal__body" id="add-form" autocomplete="off">
+          <label class="field">
+            <span class="field__label">IP / hostname</span>
+            <input class="input" id="add-ip" required placeholder="192.0.2.10" autocomplete="off" />
+          </label>
+
+          <div class="field-row">
+            <label class="field" style="flex:0 0 140px">
+              <span class="field__label">Username</span>
+              <input class="input" id="add-user" value="root" autocomplete="off" />
+            </label>
+            <label class="field" style="flex:1">
+              <span class="field__label">Password</span>
+              <input class="input" id="add-pass" type="password" required autocomplete="new-password" />
+            </label>
+          </div>
+
+          <label class="field">
+            <span class="field__label">Friendly name</span>
+            <input class="input" id="add-name" placeholder="(optional, defaults to IP)" autocomplete="off" />
+          </label>
+
+          <div class="field-checks">
+            <label class="check"><input type="checkbox" id="add-trust" checked /> <span>Trust self-signed certificate</span></label>
+            <label class="check"><input type="checkbox" id="add-install" checked /> <span>Auto-install / upgrade axperf ACAP</span></label>
+          </div>
+        </form>
+
+        <div class="modal__progress" id="add-progress" hidden>
+          <div class="progress__title" id="add-progress-title">Working…</div>
+          <ul class="progress__log" id="add-progress-log"></ul>
+        </div>
+
+        <footer class="modal__foot">
+          <button class="btn" data-modal-close="add-modal" id="add-cancel">Cancel</button>
+          <button class="btn btn--primary" id="add-submit" form="add-form" type="submit">Add camera</button>
+        </footer>
+      </div>
+    </div>
+
+    <!-- =========================== CAMERA ACTIONS MENU =========================== -->
+    <div class="cammenu" id="cammenu" hidden>
+      <button class="cammenu__item" data-cammenu="refresh">Refresh metadata</button>
+      <button class="cammenu__item" data-cammenu="edit">Edit credentials…</button>
+      <button class="cammenu__item" data-cammenu="schedules">Schedules…</button>
+      <button class="cammenu__item" data-cammenu="reinstall">Reinstall axperf ACAP</button>
+      <button class="cammenu__item cammenu__item--danger" data-cammenu="remove">Remove camera</button>
+    </div>
+
+    <!-- =========================== EDIT CREDENTIALS MODAL =========================== -->
+    <div class="modal-back" id="edit-modal" hidden>
+      <div class="modal" role="dialog" aria-labelledby="edit-modal-title">
+        <header class="modal__head">
+          <h2 class="modal__title" id="edit-modal-title">Edit credentials</h2>
+          <button class="btn btn--ghost" data-modal-close="edit-modal" aria-label="Close">×</button>
+        </header>
+        <form class="modal__body" id="edit-form" autocomplete="off">
+          <label class="field">
+            <span class="field__label">Friendly name</span>
+            <input class="input" id="edit-name" autocomplete="off" />
+          </label>
+          <div class="field-row">
+            <label class="field" style="flex:0 0 140px">
+              <span class="field__label">Username</span>
+              <input class="input" id="edit-user" autocomplete="off" />
+            </label>
+            <label class="field" style="flex:1">
+              <span class="field__label">New password</span>
+              <input class="input" id="edit-pass" type="password"
+                     placeholder="(leave blank to keep current)"
+                     autocomplete="new-password" />
+            </label>
+          </div>
+          <label class="check" style="margin-top:var(--s-3)">
+            <input type="checkbox" id="edit-trust" />
+            <span>Trust self-signed certificate</span>
+          </label>
+          <div class="err-msg" id="edit-err"></div>
+        </form>
+        <footer class="modal__foot">
+          <button class="btn" data-modal-close="edit-modal">Cancel</button>
+          <button class="btn btn--primary" id="edit-save" form="edit-form" type="submit">Save</button>
+        </footer>
+      </div>
+    </div>
+
+    <!-- =========================== CUSTOM PROFILE EDITOR =========================== -->
+    <div class="modal-back" id="profile-modal" hidden>
+      <div class="modal" style="width:780px;max-width:calc(100vw - var(--s-7))" role="dialog">
+        <header class="modal__head">
+          <h2 class="modal__title" id="profile-modal-title">New custom profile</h2>
+          <button class="btn btn--ghost" data-modal-close="profile-modal">×</button>
+        </header>
+        <div class="modal__body">
+          <div class="field-row">
+            <label class="field" style="flex:0 0 200px">
+              <span class="field__label">Id</span>
+              <input class="input" id="profile-id" placeholder="e.g. uplink-stress" autocomplete="off" />
+            </label>
+            <label class="field" style="flex:1">
+              <span class="field__label">Name</span>
+              <input class="input" id="profile-name" placeholder="Display name" autocomplete="off" />
+            </label>
+          </div>
+          <label class="field">
+            <span class="field__label">Description</span>
+            <input class="input" id="profile-desc" placeholder="(optional, shown in dropdowns)" autocomplete="off" />
+          </label>
+
+          <h3 class="modal__section-title" style="margin-top:var(--s-5)">Legs</h3>
+          <p class="settings__hint" style="margin-top:0">Each leg is one iperf3 invocation. Forward = client uploads;
+          reverse = client downloads. UDP needs a bitrate (e.g. <code>8M</code>); TCP ignores it.</p>
+
+          <div class="legs-edit" id="legs-edit"></div>
+
+          <div style="display:flex;justify-content:flex-start;margin-top:var(--s-3)">
+            <button class="btn" id="profile-add-leg">+ Add leg</button>
+          </div>
+          <div class="err-msg" id="profile-err"></div>
+        </div>
+        <footer class="modal__foot">
+          <button class="btn" data-modal-close="profile-modal">Cancel</button>
+          <button class="btn btn--primary" id="profile-save">Save profile</button>
+        </footer>
+      </div>
+    </div>
+
+    <!-- =========================== SCHEDULES MODAL =========================== -->
+    <div class="modal-back" id="sched-modal" hidden>
+      <div class="modal" style="width:580px" role="dialog" aria-labelledby="sched-modal-title">
+        <header class="modal__head">
+          <h2 class="modal__title" id="sched-modal-title">Schedules</h2>
+          <button class="btn btn--ghost" data-modal-close="sched-modal" aria-label="Close">×</button>
+        </header>
+
+        <div class="modal__body">
+          <h3 class="modal__section-title">Active schedules</h3>
+          <div id="sched-list">
+            <div class="modal__empty">no schedules for this camera yet.</div>
+          </div>
+
+          <h3 class="modal__section-title" style="margin-top:var(--s-5)">Add a schedule</h3>
+          <form id="sched-form" autocomplete="off">
+            <div class="field-row">
+              <label class="field" style="flex:1">
+                <span class="field__label">Profile</span>
+                <select class="input" id="sched-profile">
+                  <option value="quick">Quick (~30 s)</option>
+                  <option value="standard">Standard (~3 min)</option>
+                  <option value="thorough">Thorough (~8 min)</option>
+                </select>
+              </label>
+              <label class="field" style="flex:1">
+                <span class="field__label">When</span>
+                <select class="input" id="sched-expr">
+                  <option value="@hourly">@hourly (every hour at :00)</option>
+                  <option value="@daily">@daily (3 AM)</option>
+                  <option value="@weekly">@weekly (Mondays 3 AM)</option>
+                  <option value="every 15m">every 15 minutes</option>
+                  <option value="every 30m">every 30 minutes</option>
+                  <option value="every 1h">every 1 hour</option>
+                  <option value="every 6h">every 6 hours</option>
+                  <option value="daily 02:30">daily 02:30</option>
+                  <option value="__custom__">custom…</option>
+                </select>
+              </label>
+            </div>
+            <label class="field" id="sched-custom-field" hidden>
+              <span class="field__label">Custom expression</span>
+              <input class="input" id="sched-custom"
+                     placeholder="e.g. every 5m   or   daily 14:00"
+                     autocomplete="off" />
+            </label>
+          </form>
+          <div class="err-msg" id="sched-err"></div>
+        </div>
+
+        <footer class="modal__foot">
+          <button class="btn" data-modal-close="sched-modal">Close</button>
+          <button class="btn btn--primary" id="sched-add">Add schedule</button>
+        </footer>
+      </div>
+    </div>
+
+    <!-- =========================== TWEAKS =========================== -->
+    <aside class="tweaks" id="tweaks-panel">
+      <div class="tweaks__head">
+        <span class="tweaks__title">Tweaks</span>
+        <button class="btn btn--ghost" id="tweaks-close">×</button>
+      </div>
+      <div class="tweaks__body">
+        <div class="tweak-row">
+          <span class="tweak-row__label">Accent hue</span>
+          <div class="tweak-swatches" id="tweak-swatches"></div>
+        </div>
+        <div class="tweak-row">
+          <span class="tweak-row__label">Density</span>
+          <div class="tweak-segment" id="tweak-density">
+            <button data-density="dense">Dense</button>
+            <button data-density="normal">Normal</button>
+            <button data-density="roomy">Roomy</button>
+          </div>
+        </div>
+        <div class="tweak-row" style="color:var(--fg-2);font-family:var(--font-mono);font-size:11px;line-height:1.5">
+          Lumen is the default. Cyan and Amber feel adjacent to broadcast/network gear; Ember reads more aggressive.
+        </div>
+      </div>
+    </aside>
+
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

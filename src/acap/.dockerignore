@@ -1,0 +1,6 @@
+app/*.eap
+app/*.o
+app/debug/
+app/lib/
+.env.devices
+.git

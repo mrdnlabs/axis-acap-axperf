@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>axperf — network performance test</title>
+<style>
+  :root { color-scheme: dark; --bg:#0d0f12; --panel:#15191e; --line:#23282f;
+          --fg:#d9dde2; --muted:#7d8590; --ok:#7fdc7f; --warn:#f0b96a;
+          --err:#ff6b6b; --accent:#3aaaff; }
+  * { box-sizing: border-box; }
+  body { font: 14px ui-monospace, "SF Mono", Menlo, monospace;
+         background: var(--bg); color: var(--fg); margin: 0;
+         padding: 20px 24px; }
+  header { display:flex; justify-content:space-between; align-items:baseline;
+           padding-bottom:12px; border-bottom:1px solid var(--line);
+           margin-bottom:18px; }
+  h1 { font-size:16px; margin:0; color:#fff; letter-spacing:0.3px; }
+  .sub { color: var(--muted); font-size:12px; }
+  .grid { display:grid; grid-template-columns: 1fr 1fr; gap:16px; }
+  .card { background: var(--panel); border:1px solid var(--line);
+          border-radius:8px; padding:14px 16px; }
+  .card h2 { font-size:12px; text-transform:uppercase; color:var(--muted);
+             margin:0 0 10px; letter-spacing:1px; font-weight:600; }
+  .row { display:flex; justify-content:space-between;
+         padding:4px 0; border-bottom:1px dashed var(--line); }
+  .row:last-child { border-bottom: 0; }
+  .row .k { color: var(--muted); }
+  .row .v { color: var(--fg); }
+  .pill { display:inline-block; padding:2px 8px; border-radius:10px;
+          font-size:11px; font-weight:600; letter-spacing:0.5px;
+          text-transform:uppercase; border:1px solid currentColor; }
+  .pill.idle    { color: var(--muted); }
+  .pill.arming  { color: var(--accent); }
+  .pill.running { color: var(--accent); animation: pulse 1.2s infinite; }
+  .pill.done    { color: var(--ok); }
+  .pill.error,
+  .pill.aborted { color: var(--err); }
+  @keyframes pulse { 50% { opacity:0.4; } }
+  button { background:#1d242c; color:var(--fg); border:1px solid #2c3540;
+           padding:8px 14px; border-radius:6px; font:inherit;
+           cursor:pointer; transition:.15s background; }
+  button:hover { background:#283038; }
+  button.primary { background: var(--accent); border-color: var(--accent);
+                   color:#001827; font-weight:600; }
+  button:disabled { opacity:0.4; cursor:not-allowed; }
+  .actions { display:flex; gap:10px; align-items:center; flex-wrap:wrap;
+             margin-top:8px; }
+  input[type=number] { width:90px; background:#0a0d11; color:var(--fg);
+                       border:1px solid #2c3540; border-radius:4px;
+                       padding:6px 8px; font:inherit; }
+  pre { background:#0a0d11; padding:12px; border-radius:6px;
+        overflow:auto; max-height:50vh; font-size:12px; color:#cbd1d8;
+        white-space: pre-wrap; word-break: break-word; }
+  .footer { color:var(--muted); font-size:11px; margin-top:24px; }
+  .err-msg { color: var(--err); font-size:12px; margin-top:8px; }
+  @media (max-width: 720px) { .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+
+<header>
+  <div>
+    <h1>axperf</h1>
+    <div class="sub">on-demand iperf3 server for ACS link diagnostics</div>
+  </div>
+  <div class="sub" id="version">…</div>
+</header>
+
+<div class="grid">
+
+  <section class="card">
+    <h2>state</h2>
+    <div class="row"><span class="k">state</span>
+      <span class="v"><span id="state-pill" class="pill idle">idle</span></span></div>
+    <div class="row"><span class="k">run id</span>
+      <span class="v" id="run-id">—</span></div>
+    <div class="row"><span class="k">port</span>
+      <span class="v" id="run-port">—</span></div>
+    <div class="row"><span class="k">started</span>
+      <span class="v" id="started">—</span></div>
+    <div class="row"><span class="k">ended</span>
+      <span class="v" id="ended">—</span></div>
+    <div class="row"><span class="k">exit code</span>
+      <span class="v" id="exit">—</span></div>
+    <div id="err" class="err-msg"></div>
+  </section>
+
+  <section class="card" style="grid-column: 1 / -1">
+    <h2>last result (iperf3 -J output)</h2>
+    <pre id="result">—</pre>
+  </section>
+
+</div>
+
+<p class="footer" id="proxy-base"></p>
+<p class="footer">Read-only status — tests are driven from <code>axperf-server</code> on the Windows host.</p>
+
+<script>
+const API = "/local/axperf/api";
+document.getElementById("proxy-base").textContent = "API base: " + API;
+
+const $ = (id) => document.getElementById(id);
+const fmtTs = (s) => s ? new Date(s * 1000).toLocaleString() : "—";
+
+async function refresh() {
+  try {
+    const s = await (await fetch(`${API}/status`,
+                                 {credentials:"same-origin"})).json();
+    $("state-pill").textContent = s.state;
+    $("state-pill").className   = "pill " + s.state;
+    $("run-id").textContent  = s.run_id || "—";
+    $("run-port").textContent = s.port || "—";
+    $("started").textContent = fmtTs(s.started_at);
+    $("ended").textContent   = fmtTs(s.ended_at);
+    $("exit").textContent    = s.exit_code === -1 ? "—" : s.exit_code;
+    $("err").textContent     = s.error || "";
+
+    if (s.has_result) {
+      const r = await (await fetch(`${API}/result`,
+                                   {credentials:"same-origin"})).json();
+      $("result").textContent = JSON.stringify(r.iperf3, null, 2);
+    }
+  } catch (e) {
+    $("err").textContent = "fetch error: " + e;
+  }
+}
+
+async function loadVersion() {
+  try {
+    const v = await (await fetch(`${API}/version`,
+                                 {credentials:"same-origin"})).json();
+    $("version").textContent = `v${v.version} · iperf3 ${v.iperf3_executable ? "ok" : "MISSING"}`;
+  } catch (_) { /* ignored */ }
+}
+
+loadVersion();
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

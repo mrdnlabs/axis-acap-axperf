@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>axperf</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div class="app">
+
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand__mark" aria-hidden="true"></span>
+        <span class="brand__name">axperf</span>
+        <span class="brand__tag">v0.3.1 · :5202</span>
+      </div>
+      <nav class="crumbs" id="crumbs"></nav>
+      <div class="topbar__right">
+        <span class="dot" aria-hidden="true"></span>
+        <span>ACS host · WIN-ACS-01</span>
+        <button class="btn btn--ghost" id="tweaks-toggle">Tweaks</button>
+      </div>
+    </header>
+
+    <div class="runstrip" id="runstrip"></div>
+
+    <!-- =========================== DASHBOARD =========================== -->
+    <main id="view-dashboard" class="view is-active">
+
+      <div class="toolbar">
+        <div class="toolbar__left">
+          <button class="btn btn--primary">+ Add camera</button>
+          <button class="btn">Refresh</button>
+          <button class="btn" id="open-detail-demo">Open last run</button>
+        </div>
+        <div class="toolbar__right">
+          <div class="search-wrap">
+            <input class="input input--search" id="search" placeholder="filter cameras…" />
+          </div>
+        </div>
+      </div>
+
+      <section class="section">
+        <header class="section__head">
+          <h2 class="section__title">Throughput · TCP forward</h2>
+          <span class="section__meta" id="chart-meta"></span>
+        </header>
+        <div class="chart" id="timeline"></div>
+      </section>
+
+      <section class="section" style="padding:0;border-bottom:0">
+        <header class="section__head" style="padding:var(--s-5);margin-bottom:0;border-bottom:1px solid var(--rule)">
+          <h2 class="section__title">Cameras</h2>
+          <span class="section__meta">click a card to scope chart + history</span>
+        </header>
+        <div class="grid" id="cams"></div>
+      </section>
+
+      <section class="section" style="padding:0">
+        <header class="section__head" style="padding:var(--s-5);margin-bottom:0;border-bottom:1px solid var(--rule)">
+          <h2 class="section__title">Run history</h2>
+          <span class="section__meta" id="history-meta"></span>
+        </header>
+        <div id="history"></div>
+      </section>
+
+      <div class="compare-bar" id="compare-bar">
+        <div>
+          <span class="compare-bar__count" id="compare-count">0</span>
+          <span style="color:var(--fg-2)"> of 2 runs selected — pick exactly two to diff</span>
+        </div>
+        <div style="display:flex;gap:var(--s-2)">
+          <button class="btn" id="compare-clear">Clear</button>
+          <button class="btn btn--primary" id="compare-btn">Compare 2 →</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- =========================== RUN DETAIL =========================== -->
+    <main id="view-detail" class="view">
+      <div style="padding:var(--s-3) var(--s-5);border-bottom:1px solid var(--rule);background:var(--bg-0)">
+        <button class="btn btn--ghost" id="back-to-dash">← Back to dashboard</button>
+      </div>
+      <div class="detail-head" id="detail-head"></div>
+      <div class="legs" id="detail-legs"></div>
+      <div class="json" id="detail-json">
+        <div class="json__head" id="json-toggle">
+          <span class="json__head-title">Raw iperf3 -J output</span>
+          <span class="json__head-meta" id="detail-json-meta"></span>
+        </div>
+        <pre class="json__body" id="detail-json-body"></pre>
+      </div>
+    </main>
+
+    <!-- =========================== TWEAKS =========================== -->
+    <aside class="tweaks" id="tweaks-panel">
+      <div class="tweaks__head">
+        <span class="tweaks__title">Tweaks</span>
+        <button class="btn btn--ghost" id="tweaks-close">×</button>
+      </div>
+      <div class="tweaks__body">
+        <div class="tweak-row">
+          <span class="tweak-row__label">Accent hue</span>
+          <div class="tweak-swatches" id="tweak-swatches"></div>
+        </div>
+        <div class="tweak-row">
+          <span class="tweak-row__label">Density</span>
+          <div class="tweak-segment" id="tweak-density">
+            <button data-density="dense">Dense</button>
+            <button data-density="normal">Normal</button>
+            <button data-density="roomy">Roomy</button>
+          </div>
+        </div>
+        <div class="tweak-row" style="color:var(--fg-2);font-family:var(--font-mono);font-size:11px;line-height:1.5">
+          Lumen is the default. Cyan and Amber feel adjacent to broadcast/network gear; Ember reads more aggressive.
+        </div>
+      </div>
+    </aside>
+
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
