@@ -27,7 +27,7 @@ public sealed class LegSummary
 
     public static LegSummary FromIperfJson(JsonElement? root, bool clientOk)
     {
-        if (root is not JsonElement r) return new LegSummary { Ok = false };
+        if (root is not JsonElement r || r.ValueKind!=JsonValueKind.Object || r.TryGetProperty("error",out _)) return new LegSummary { Ok = false };
 
         if (!r.TryGetProperty("end", out var end))
             return new LegSummary { Ok = false };
@@ -38,7 +38,7 @@ public sealed class LegSummary
 
         return new LegSummary
         {
-            Ok           = clientOk,
+            Ok           = clientOk && TryGetDouble(bwSum,"seconds") is >0 && TryGetDouble(bwSum,"bits_per_second") is >=0,
             Seconds      = TryGetDouble(bwSum, "seconds"),
             BitsPerSec   = TryGetDouble(bwSum, "bits_per_second"),
             Retransmits  = TryGetInt(sentSum, "retransmits"),
@@ -62,6 +62,6 @@ public sealed class LegSummary
     {
         if (el is not JsonElement e || e.ValueKind != JsonValueKind.Object) return null;
         if (!e.TryGetProperty(name, out var v)) return null;
-        return v.ValueKind == JsonValueKind.Number ? v.GetInt32() : null;
+        return v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var value) ? value : null;
     }
 }

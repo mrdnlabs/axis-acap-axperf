@@ -1,7 +1,7 @@
 # Research Plan — Axis ACAP Network Performance Testing Tool
 
 **Date started:** 2026-04-28
-**Researcher:** Claude (agentic) for David Nicholl (anthropic@davidnicholl.com)
+**Researcher:** Claude (agentic) for David Nicholl
 
 ---
 
@@ -63,7 +63,6 @@ Confirmed live target on the user's LAN:
 | SoC | Axis Artpec-8 |
 | Architecture | aarch64 |
 | AXIS OS | 12.9.57 (build 2026-02-20) |
-| Serial | B8A44F661A2F |
 | LAN ping | ~2.7 ms |
 
 (Credentials are stored only in an out-of-tree `.env.devices` style file — never committed.)

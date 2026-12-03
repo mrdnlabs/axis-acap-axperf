@@ -56,7 +56,7 @@ public static class RunSavedRunner
         {
             var rec = await runner.RunAsync(device, profile,
                 iperfPort: settings.Current.DefaultIperfPort,
-                progress: new Progress<string>(s => Console.WriteLine($"[axperf] {s}")));
+                progress: new Progress<string>(s => Console.WriteLine($"[axperf] {s}")), ct: ct);
             Console.WriteLine($">> done. legs={rec.Legs.Count} errors={rec.Errors.Count}");
             return 0;  // even if rec.Errors.Count > 0, we recorded it; don't disable schedule
         }

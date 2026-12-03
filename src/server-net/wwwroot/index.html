@@ -16,12 +16,12 @@
       <div class="brand">
         <span class="brand__mark" aria-hidden="true"></span>
         <span class="brand__name">axperf</span>
-        <span class="brand__tag">v0.3.1 · :5202</span>
+        <span class="brand__tag">v0.4.0</span>
       </div>
       <nav class="crumbs" id="crumbs"></nav>
       <div class="topbar__right">
         <span class="dot" aria-hidden="true"></span>
-        <span>ACS host · WIN-ACS-01</span>
+        <span>Local diagnostics</span>
         <button class="btn btn--ghost" id="settings-toggle">Settings</button>
         <button class="btn btn--ghost" id="tweaks-toggle">Tweaks</button>
       </div>
@@ -47,6 +47,24 @@
           </div>
         </div>
       </div>
+
+      <section class="section" id="latency-monitor">
+        <header class="section__head"><h2 class="section__title">Latency monitor</h2><span class="section__meta">1-second warning · recovery optional</span></header>
+        <p class="settings__hint">The RTSP probe measures source-image age on arrival here. It cannot see an ACS or phone display queue. Viewer timing requires an instrumented client. A probe creates one additional video subscription.</p>
+        <form id="monitor-form" class="monitor-form">
+          <label class="field"><span class="field__label">Device</span><select class="input" id="monitor-device" required></select></label>
+          <label class="field"><span class="field__label">Timing method</span><select class="input" id="monitor-method"><option value="auto">Axis timestamp, then RTCP</option><option value="rtp_extension">Axis / ONVIF timestamp</option><option value="rtcp">RTCP clock mapping</option><option value="viewer">Instrumented viewer reports</option></select></label>
+          <label class="field"><span class="field__label">Warn above (seconds)</span><input class="input" id="monitor-threshold" type="number" value="1" min="0.1" max="60" step="0.1" required></label>
+          <label class="field"><span class="field__label">Probe FPS</span><input class="input" id="monitor-fps" type="number" value="5" min="1" max="30" required></label>
+          <label class="field"><span class="field__label">Probe resolution</span><select class="input" id="monitor-resolution"><option>320x180</option><option selected>640x360</option><option>1280x720</option></select></label>
+          <label class="field"><span class="field__label">RTSP port</span><input class="input" id="monitor-port" type="number" value="554" min="1" max="65535" required></label>
+          <label><input type="checkbox" id="monitor-tls"> RTSPS</label>
+          <label><input type="checkbox" id="monitor-recovery"> Automatic probe reconnect</label>
+          <button class="btn btn--primary" id="monitor-start" type="submit">Start monitoring</button>
+        </form>
+        <p class="settings__hint">Recovery is off by default. When enabled: confirmed stale age for 5 seconds, at least 60 seconds between reconnects, maximum 3 per hour. Only axperf's probe is reconnected. Precise clock measurements require the updated camera ACAP.</p>
+        <p id="monitor-error" class="monitor-error" role="alert"></p><div id="monitor-results"></div>
+      </section>
 
       <section class="section">
         <header class="section__head">
@@ -419,5 +437,6 @@
   </div>
 
   <script src="app.js"></script>
+  <script src="monitor.js"></script>
 </body>
 </html>

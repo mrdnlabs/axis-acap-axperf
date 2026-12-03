@@ -94,28 +94,38 @@ const HUE_VARS = ['var(--c1)', 'var(--c2)', 'var(--c3)', 'var(--c4)', 'var(--c5)
 /* API fetchers                                                  */
 /* ============================================================ */
 
-async function api(method, path, body) {
+let sessionPromise;
+const activeRuns = new Map();
+async function api(method, path, body, retry = true) {
+  const headers = body ? { 'Content-Type': 'application/json' } : {};
+  if (!['GET','HEAD'].includes(method)) {
+    sessionPromise ||= fetch('/api/session').then(r=>{if(!r.ok)throw new Error('Local session unavailable');return r.json();});
+    headers['X-Axperf-Token'] = (await sessionPromise).token;
+  }
   const r = await fetch(path, {
     method,
     credentials: 'same-origin',
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    headers,
     body: body ? JSON.stringify(body) : undefined,
   });
+  if(r.status===403 && retry && !['GET','HEAD'].includes(method)){sessionPromise=null;return api(method,path,body,false);}
   let payload = null;
   try { payload = await r.json(); } catch {}
   if (!r.ok) {
     const msg = payload?.error || `${method} ${path} → HTTP ${r.status}`;
-    throw new Error(msg);
+    const error=new Error(msg); error.status=r.status; throw error;
   }
   return payload;
 }
 
 async function loadDevicesAndRuns({ probeHealth = true } = {}) {
-  const [devices, runs] = await Promise.all([
+  const [devices, runs, active] = await Promise.all([
     api('GET', '/api/devices'),
-    api('GET', '/api/runs?range=14d'),
+    api('GET', '/api/runs?range=14d&limit=200'),
+    api('GET', '/api/runs/active'),
   ]);
 
+  for (const run of active) activeRuns.set(run.device_id, run.run_id);
   // Build cameras[] — assign a stable hue by registry order.
   state.cameras = devices.map((d, i) => {
     const camRuns = runs
@@ -124,7 +134,7 @@ async function loadDevicesAndRuns({ probeHealth = true } = {}) {
     const last  = camRuns[0];
     const prev  = camRuns[1];
     const lastSeen = last ? new Date(last.generated_at) : (d.last_seen_utc ? new Date(d.last_seen_utc) : null);
-    const status = last ? last.status : 'idle';
+    const status = active.some(r=>r.device_id===d.id) ? 'running' : last ? last.status : 'idle';
     return {
       id:       d.id,
       name:     d.friendly_name || d.ip,
@@ -154,8 +164,8 @@ async function loadDevicesAndRuns({ probeHealth = true } = {}) {
     camName:  r.camera_name,
     profile:  r.profile,
     tag:      r.tag || '',
-    fwd:      r.fwd_mbps ?? 0,
-    rev:      r.rev_mbps ?? 0,
+    fwd:      r.fwd_mbps ?? null,
+    rev:      r.rev_mbps ?? null,
     udp:      r.udp_mbps != null
                 ? `${r.udp_mbps}M / ${r.udp_jitter_ms ?? 0}ms / ${r.udp_loss_pct ?? 0}%`
                 : null,
@@ -180,6 +190,7 @@ async function loadDevicesAndRuns({ probeHealth = true } = {}) {
   // Probe ACAP health per device in parallel (fire-and-forget; refresh
   // when each one returns).  Expensive so it's optional.
   if (probeHealth) probeAllHealth();
+  if(activeRuns.size) watchRun();
 }
 
 async function probeAllHealth() {
@@ -208,7 +219,8 @@ async function patchRun(id, fields) {
 }
 
 async function triggerRun(deviceId, profileId) {
-  return api('POST', `/api/devices/${encodeURIComponent(deviceId)}/runs`, { profile_id: profileId });
+  const accepted = await api('POST', `/api/devices/${encodeURIComponent(deviceId)}/runs`, { profile_id: profileId });
+  activeRuns.set(deviceId, accepted.run_id); return accepted;
 }
 
 /* ============================================================ */
@@ -264,13 +276,13 @@ function renderTimeline() {
     const pts = state.series[c.id] || [];
     if (pts.length === 0) return '';
     const d = pts.map((p, i) => (i ? 'L' : 'M') + x(p.t).toFixed(1) + ' ' + y(p.v).toFixed(1)).join(' ');
-    return `<path class="line" data-cam="${c.id}" d="${d}" fill="none" stroke="${c.hue}" stroke-width="1" vector-effect="non-scaling-stroke"/>`;
+    return `<path class="line" data-cam="${escapeHtml(c.id)}" d="${d}" fill="none" stroke="${c.hue}" stroke-width="1" vector-effect="non-scaling-stroke"/>`;
   }).join('');
 
   // Markers on every run point. Tagged ones are interactive.
   const markers = camsToShow.flatMap(c =>
     (state.series[c.id] || []).map(p =>
-      `<circle data-cam="${c.id}" data-t="${+p.t}" data-v="${p.v}" data-tag="${p.tag || ''}" cx="${x(p.t).toFixed(1)}" cy="${y(p.v).toFixed(1)}" r="${p.tag ? 2 : 1.4}" fill="${c.hue}"/>`
+      `<circle data-cam="${escapeHtml(c.id)}" data-t="${+p.t}" data-v="${p.v}" data-tag="${escapeHtml(p.tag || '')}" cx="${x(p.t).toFixed(1)}" cy="${y(p.v).toFixed(1)}" r="${p.tag ? 2 : 1.4}" fill="${c.hue}"/>`
     )
   ).join('');
 
@@ -302,7 +314,7 @@ function renderTimeline() {
       ${camsToShow.map(c => `
         <div class="chart__legend-item">
           <span class="chart__legend-swatch" style="background:${c.hue}"></span>
-          <span>${c.name}</span>
+          <span>${escapeHtml(c.name)}</span>
         </div>
       `).join('')}
     </div>
@@ -320,10 +332,10 @@ function renderTimeline() {
       const t = new Date(parseInt(circle.dataset.t));
       const v = circle.dataset.v;
       tooltip.innerHTML = `
-        <div class="chart__tooltip-row"><span class="chart__tooltip-label">camera</span><span>${cam?.name || circle.dataset.cam}</span></div>
+        <div class="chart__tooltip-row"><span class="chart__tooltip-label">camera</span><span>${escapeHtml(cam?.name || circle.dataset.cam)}</span></div>
         <div class="chart__tooltip-row"><span class="chart__tooltip-label">when</span><span>${t.toLocaleString('en', { month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit' })}</span></div>
         <div class="chart__tooltip-row"><span class="chart__tooltip-label">tcp fwd</span><span>${v} Mbps</span></div>
-        <div class="chart__tooltip-tag">tag: ${tag}</div>
+        <div class="chart__tooltip-tag">tag: ${escapeHtml(tag)}</div>
       `;
       tooltip.style.left = (parseFloat(circle.getAttribute('cx')) + 12) + 'px';
       tooltip.style.top = (parseFloat(circle.getAttribute('cy')) - 8) + 'px';
@@ -395,13 +407,13 @@ function renderCameras() {
     const arrow = s => s === 'up' ? '△' : s === 'down' ? '▽' : '·';
 
     return `
-      <article class="cam ${isSelected ? 'is-selected' : ''} ${unhealthy ? 'is-unhealthy' : ''}" data-cam="${c.id}">
+      <article class="cam ${isSelected ? 'is-selected' : ''} ${unhealthy ? 'is-unhealthy' : ''}" data-cam="${escapeHtml(c.id)}">
         <header class="cam__head">
           <div class="cam__head-l">
             <span class="cam__hue" style="background:${c.hue}"></span>
-            <span class="cam__name">${c.name}</span>
+            <span class="cam__name">${escapeHtml(c.name)}</span>
           </div>
-          <span class="pill pill--${pillKind}" title="${c.health?.error || ''}">
+          <span class="pill pill--${pillKind}" title="${escapeHtml(c.health?.error || '')}">
             <span class="pill__dot"></span>
             ${stateLabel}
           </span>
@@ -409,13 +421,13 @@ function renderCameras() {
 
         ${healthHint ? `
           <div class="cam__hint cam__hint--${pillKind}">
-            <span class="cam__hint-title">${healthHint.title}</span>
-            <span class="cam__hint-body">${healthHint.body}</span>
+            <span class="cam__hint-title">${escapeHtml(healthHint.title)}</span>
+            <span class="cam__hint-body">${escapeHtml(healthHint.body)}</span>
           </div>
         ` : `
           <div class="cam__numbers">
             <div class="cam__metric">
-              <span class="cam__metric-label">TCP fwd</span>
+              <span class="cam__metric-label">Windows → camera TCP</span>
               <span class="cam__metric-value">
                 ${fmtMbps(c.fwd)}<span class="cam__metric-unit">${c.fwd ? unitFor(c.fwd) : ''}</span>
               </span>
@@ -424,7 +436,7 @@ function renderCameras() {
               </span>
             </div>
             <div class="cam__metric">
-              <span class="cam__metric-label">TCP rev</span>
+              <span class="cam__metric-label">Camera → Windows TCP</span>
               <span class="cam__metric-value">
                 ${fmtMbps(c.rev)}<span class="cam__metric-unit">${c.rev ? unitFor(c.rev) : ''}</span>
               </span>
@@ -439,27 +451,28 @@ function renderCameras() {
 
         <footer class="cam__foot">
           <div class="cam__foot-meta">
-            <span>${c.ip}</span>
-            <span>${c.arch}</span>
-            <span>OS ${c.os}</span>
+            <span>${escapeHtml(c.ip)}</span>
+            <span>${escapeHtml(c.arch)}</span>
+            <span>OS ${escapeHtml(c.os)}</span>
           </div>
           <span>${fmtRelTime(c.lastSeen)} ago</span>
         </footer>
 
         <div class="cam__actions">
+          ${activeRuns.has(c.id) ? `<button class="btn" data-act="abort" data-cam="${escapeHtml(c.id)}">Abort run</button>` : ''}
           ${healthHint?.action?.kind === 'install' ? `
-            <button class="btn btn--primary cam__actions-install" data-act="install" data-cam="${c.id}">
-              ${healthHint.action.label}
+            <button class="btn btn--primary cam__actions-install" data-act="install" data-cam="${escapeHtml(c.id)}">
+              ${escapeHtml(healthHint.action.label)}
             </button>
-            <button class="btn btn--icon" data-act="more" data-cam="${c.id}" title="More">···</button>
+            <button class="btn btn--icon" data-act="more" data-cam="${escapeHtml(c.id)}" title="More">···</button>
           ` : healthHint ? `
             <button class="btn" disabled style="grid-column:1/4">${pillLabel}</button>
-            <button class="btn btn--icon" data-act="more" data-cam="${c.id}" title="More">···</button>
+            <button class="btn btn--icon" data-act="more" data-cam="${escapeHtml(c.id)}" title="More">···</button>
           ` : `
-            <button class="btn ${state.settings.default_profile_id === 'quick'    ? 'is-default-profile' : ''}" data-act="quick"    data-cam="${c.id}">Quick</button>
-            <button class="btn ${state.settings.default_profile_id === 'standard' ? 'is-default-profile' : ''}" data-act="standard" data-cam="${c.id}">Standard</button>
-            <button class="btn ${state.settings.default_profile_id === 'thorough' ? 'is-default-profile' : ''}" data-act="thorough" data-cam="${c.id}">Thorough</button>
-            <button class="btn btn--more" data-act="more" data-cam="${c.id}" title="More actions" aria-label="More actions">${MORE_ICON}</button>
+            <button class="btn ${state.settings.default_profile_id === 'quick'    ? 'is-default-profile' : ''}" data-act="quick"    data-cam="${escapeHtml(c.id)}">Quick</button>
+            <button class="btn ${state.settings.default_profile_id === 'standard' ? 'is-default-profile' : ''}" data-act="standard" data-cam="${escapeHtml(c.id)}">Standard</button>
+            <button class="btn ${state.settings.default_profile_id === 'thorough' ? 'is-default-profile' : ''}" data-act="thorough" data-cam="${escapeHtml(c.id)}">Thorough</button>
+            <button class="btn btn--more" data-act="more" data-cam="${escapeHtml(c.id)}" title="More actions" aria-label="More actions">${MORE_ICON}</button>
           `}
         </div>
       </article>
@@ -484,6 +497,7 @@ function renderCameras() {
         openCamMenu(cam, b);
         return;
       }
+      if(act==='abort'){try{await api('DELETE',`/api/runs/${encodeURIComponent(activeRuns.get(cam))}`);watchRun();}catch(err){toast(err.message,true);}return;}
       if (act === 'install') {
         triggerInstallFor(cam);
         return;
@@ -569,7 +583,7 @@ async function triggerInstallFor(camId) {
     const r = await api('POST', `/api/devices/${encodeURIComponent(camId)}/reinstall`);
     await pollAddJob(r.job_id);
   } catch (err) {
-    $('#add-progress-log').innerHTML += `<li class="is-error">${err.message}</li>`;
+    $('#add-progress-log').innerHTML += `<li class="is-error">${escapeHtml(err.message)}</li>`;
     addModalState.locked = false;
   } finally {
     $('#add-cancel').disabled = false;
@@ -595,27 +609,25 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') closeCamMenu();
 });
 
-let watchTimer = null;
-function watchRun(deviceId) {
-  if (watchTimer) clearInterval(watchTimer);
-  let ticks = 0;
-  const baselineRunIds = new Set(state.runs.filter(r => r.cam === deviceId).map(r => r.id));
-  watchTimer = setInterval(async () => {
-    ticks++;
+window.axperfApi = api;
+let watchingRuns = false;
+function watchRun() {
+  if (watchingRuns) return;
+  watchingRuns = true;
+  (async () => {
     try {
-      await loadDevicesAndRuns();
-      const newest = state.runs.find(r => r.cam === deviceId && !baselineRunIds.has(r.id));
-      if (newest) {
-        toast(`done: ${newest.fwd} fwd / ${newest.rev} rev Mbps`);
-        clearInterval(watchTimer);
-        watchTimer = null;
-      } else if (ticks > 30) {
-        clearInterval(watchTimer);
-        watchTimer = null;
+      while (activeRuns.size) {
+        for (const [deviceId,runId] of [...activeRuns]) {
+          try {
+            const run=await api('GET',`/api/runs/${encodeURIComponent(runId)}`);
+            if(run.state!=='running') {activeRuns.delete(deviceId);toast(`${run.state}: ${run.last_message || 'complete'}`,run.state!=='done');}
+          } catch(err) {if(err.status===404)activeRuns.delete(deviceId);toast(err.message,true);}
+        }
+        try {await loadDevicesAndRuns({probeHealth:false}); render();}catch(err){toast(err.message,true);}
+        if(activeRuns.size) await sleep(2000);
       }
-      render();
-    } catch {}
-  }, 3000);
+    } finally { watchingRuns=false; }
+  })().catch(err=>toast(err.message,true));
 }
 
 /* ============================================================ */
@@ -672,26 +684,26 @@ function renderHistory() {
         ${rows.map(r => {
           const sel = state.selectedRuns.has(r.id);
           const summary = r.status === 'error'
-            ? `<span style="color:var(--state-error)">${r.err || 'error'}</span>`
+            ? `<span style="color:var(--state-error)">${escapeHtml(r.err || 'error')}</span>`
             : r.udp
               ? `${r.fwd} / ${r.rev} Mbps · UDP ${r.udp}`
               : `${r.fwd} fwd / ${r.rev} rev <span style="color:var(--fg-2)">Mbps</span>`;
           return `
-            <tr data-run="${r.id}" class="${sel ? 'is-selected' : ''}">
-              <td><span class="checkbox ${sel ? 'is-checked' : ''}" data-check="${r.id}"></span></td>
-              <td class="col-time">${r.t}</td>
-              <td class="col-cam">${r.camName}</td>
-              <td>${r.profile}</td>
+            <tr data-run="${escapeHtml(r.id)}" class="${sel ? 'is-selected' : ''}">
+              <td><span class="checkbox ${sel ? 'is-checked' : ''}" data-check="${escapeHtml(r.id)}"></span></td>
+              <td class="col-time">${escapeHtml(r.t)}</td>
+              <td class="col-cam">${escapeHtml(r.camName)}</td>
+              <td>${escapeHtml(r.profile)}</td>
               <td class="col-summary">${summary}</td>
               <td class="col-tag">
-                <span class="tag-inline" data-tag-edit="${r.id}" tabindex="0"
+                <span class="tag-inline" data-tag-edit="${escapeHtml(r.id)}" tabindex="0"
                       title="click to edit tag">${r.tag
                         ? escapeHtml(r.tag)
                         : '<span style="color:var(--fg-3)">— click to add tag</span>'}</span>
               </td>
               <td><span class="pill pill--${r.status}"><span class="pill__dot"></span>${r.status.toUpperCase()}</span></td>
               <td style="text-align:right">
-                <button class="btn btn--ghost" data-act="open" data-run="${r.id}">Open</button>
+                <button class="btn btn--ghost" data-act="open" data-run="${escapeHtml(r.id)}">Open</button>
               </td>
             </tr>
           `;
@@ -843,12 +855,12 @@ function renderCrumbs() {
   if (state.scope) {
     const c = state.cameras.find(c => c.id === state.scope);
     parts.push(`<span class="crumbs__sep">/</span>`);
-    parts.push(`<span class="crumbs__chip">Showing only: ${c?.name || state.scope}<span class="crumbs__chip-x" data-clear-scope>×</span></span>`);
+    parts.push(`<span class="crumbs__chip">Showing only: ${escapeHtml(c?.name || state.scope)}<span class="crumbs__chip-x" data-clear-scope>×</span></span>`);
   }
   if (state.view === 'detail') {
     const r = state.runs.find(r => r.id === state.detailRunId);
     parts.push(`<span class="crumbs__sep">/</span>`);
-    parts.push(`<span>Run · <span class="mono" style="color:var(--fg-0)">${r?.t || state.detailRunId}</span></span>`);
+    parts.push(`<span>Run · <span class="mono" style="color:var(--fg-0)">${escapeHtml(r?.t || state.detailRunId)}</span></span>`);
   }
   if (state.view === 'compare') {
     parts.push(`<span class="crumbs__sep">/</span>`);
@@ -883,7 +895,7 @@ async function openDetail(id) {
     await loadRunDetail(id);
     renderDetail();
   } catch (err) {
-    $('#detail-head').innerHTML = `<div style="padding:var(--s-5);color:var(--state-error);font-family:var(--font-mono);font-size:12px">failed to load run: ${err.message}</div>`;
+    $('#detail-head').innerHTML = `<div style="padding:var(--s-5);color:var(--state-error);font-family:var(--font-mono);font-size:12px">failed to load run: ${escapeHtml(err.message)}</div>`;
   }
 }
 
@@ -914,12 +926,12 @@ function renderDetail() {
 
   $('#detail-head').innerHTML = `
     <div class="detail-meta">
-      <h1 class="detail-title">${detail.device_name} · ${r.profile_name || r.profile_id || '—'}</h1>
+      <h1 class="detail-title">${escapeHtml(detail.device_name)} · ${escapeHtml(r.profile_name || r.profile_id || '—')}</h1>
       <div class="detail-meta__row">
         <span>started</span><strong>${tStarted}</strong>
         <span style="margin-left:var(--s-3)">duration</span><strong>${dur}</strong>
         <span style="margin-left:var(--s-3)">errors</span><strong>${exit}</strong>
-        <span style="margin-left:var(--s-3)">id</span><strong>${id}</strong>
+        <span style="margin-left:var(--s-3)">id</span><strong>${escapeHtml(id)}</strong>
       </div>
       <div class="detail-meta__row" style="align-items:center">
         <span>tag</span>
@@ -1006,60 +1018,20 @@ function renderDetail() {
   // here is 10 s — long enough to be useful, short enough that the wait is
   // bounded.  User can extend with the prompt.
   $('#detail-pcap').addEventListener('click', async () => {
-    const btn = $('#detail-pcap');
-    const deviceId = detail.device_id;
-    const inputSec = prompt(
-      'Capture duration in seconds (5–300).\n\n' +
-      'The camera bundles the capture with a full server report — 5–10 s\n' +
-      'typically yields 100–500 MB on a busy LAN.  The transfer can take\n' +
-      'several minutes; do not navigate away from this tab.',
-      '10'
-    );
-    if (inputSec == null) return;
-    const seconds = Math.max(5, Math.min(300, parseInt(inputSec, 10) || 10));
-
-    btn.disabled = true;
-    const startedAt = Date.now();
-    btn.textContent = `Capturing ${seconds}s…`;
-    const tick = setInterval(() => {
-      const elapsed = Math.round((Date.now() - startedAt) / 1000);
-      btn.textContent = elapsed < seconds
-        ? `Capturing… ${seconds - elapsed}s`
-        : `Transferring… ${elapsed - seconds}s`;
-    }, 500);
+    const btn=$('#detail-pcap');btn.disabled=true;
     try {
-      const url = `/api/devices/${encodeURIComponent(deviceId)}/pcap?seconds=${seconds}`;
-      const resp = await fetch(url, { credentials: 'same-origin' });
-      if (!resp.ok) {
-        const errBody = await resp.json().catch(() => ({}));
-        throw new Error(errBody.error || `HTTP ${resp.status}`);
-      }
-      const blob = await resp.blob();
-      const filename = (resp.headers.get('content-disposition') || '')
-        .match(/filename="?([^";]+)"?/)?.[1]
-        || `axperf-pcap-${deviceId}-${Date.now()}.tgz`;
-      const dl = document.createElement('a');
-      dl.href = URL.createObjectURL(blob);
-      dl.download = filename;
-      dl.click();
-      URL.revokeObjectURL(dl.href);
-      const sizeMB = (blob.size / 1024 / 1024).toFixed(1);
-      const totalS = Math.round((Date.now() - startedAt) / 1000);
-      toast(`pcap downloaded · ${sizeMB} MB in ${totalS}s · ${filename}`);
-    } catch (err) {
-      toast(`pcap failed: ${err.message}`, true);
-    } finally {
-      clearInterval(tick);
-      btn.disabled = false;
-      btn.textContent = 'Capture pcap';
-    }
+      const seconds=Number(prompt('Capture seconds (5–60), max 512 MiB.','10'));
+      if(!seconds) return;
+      let job=await api('POST',`/api/devices/${encodeURIComponent(detail.device_id)}/pcap?seconds=${seconds}`);
+      while(job.state==='running') {btn.textContent=`Capturing / downloading ${Math.round(job.bytes/1048576)} MiB…`;await sleep(1500);job=await api('GET',`/api/captures/${job.id}`);}
+      if(job.state!=='done') throw new Error(job.error || 'Capture failed');
+      const link=document.createElement('a');link.href=`/api/captures/${job.id}/download`;link.download='';link.click();
+    }catch(err){toast(err.message,true);}finally{btn.disabled=false;btn.textContent='Capture pcap';}
   });
 
-  // Legs
-  const legs = (r.legs || []).map(leg => buildLegView(leg));
   $('#detail-legs').innerHTML = legs.map(L => `
     <div class="leg">
-      <div class="leg__name">${L.kind}<strong>${L.dir}</strong></div>
+      <div class="leg__name">${escapeHtml(L.kind)}<strong>${escapeHtml(L.dir)}</strong></div>
       <div class="leg__numbers">
         <div class="leg__metric">
           <span class="leg__metric-label">throughput</span>
@@ -1100,7 +1072,7 @@ function renderDetail() {
     .replace(/:\s*(true|false|null)/g, ': <span class="b">$1</span>');
 
   $('#detail-json-body').innerHTML = hl;
-  $('#detail-json-meta').textContent = `${jsonText.length.toLocaleString()} bytes · iperf 3.18`;
+  $('#detail-json-meta').textContent = `${jsonText.length.toLocaleString()} bytes · iperf 3.22`;
 }
 
 /**
@@ -1109,10 +1081,7 @@ function renderDetail() {
  */
 function buildLegView(leg) {
   const name = leg.name || 'leg';
-  const dir = name.includes('reverse') ? 'reverse'
-            : name.includes('forward') ? 'forward'
-            : name.startsWith('udp')   ? `${name.replace(/^udp_/, '')} target`
-            : '—';
+  const dir = (leg.client?.argv || []).includes('-R') ? 'camera → Windows' : 'Windows → camera';
   const kind = name.startsWith('udp') ? 'UDP' : 'TCP';
   const j = leg.client?.json;
   const end = j?.end;
@@ -1147,7 +1116,7 @@ function buildLegView(leg) {
 function renderRunMarkdown(detail) {
   const r = detail.run;
   const lines = [
-    `# axperf run · ${detail.device_name}`,
+    `# axperf run · ${escapeHtml(detail.device_name)}`,
     ``,
     `- id: \`${detail.id}\``,
     `- started: ${r.generated_at}`,
@@ -1193,7 +1162,7 @@ async function openCompare(idA, idB) {
     renderCompare(a, b);
   } catch (err) {
     $('#cmp-head').innerHTML =
-      `<div style="padding:var(--s-5);color:var(--state-error);font-family:var(--font-mono);font-size:12px">failed to load: ${err.message}</div>`;
+      `<div style="padding:var(--s-5);color:var(--state-error);font-family:var(--font-mono);font-size:12px">failed to load: ${escapeHtml(err.message)}</div>`;
   }
 }
 
@@ -1385,7 +1354,7 @@ async function openSettingsView() {
     $('#set-path-history').textContent  = data.history_path;
     $('#set-path-bin').textContent      = data.bin_path;
   } catch (err) {
-    $('#set-err').textContent = `failed to load: ${err.message}`;
+    $('#set-err').textContent = `failed to load: ${escapeHtml(err.message)}`;
   }
   await renderProfilesList();
 }
@@ -1561,7 +1530,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const editing = $('#profile-id').disabled;
       if (editing) await api('PUT', `/api/profiles/${encodeURIComponent(id)}`, body);
       else         await api('POST', '/api/profiles', body);
-      toast(`profile saved: ${id}`);
+      toast(`profile saved: ${escapeHtml(id)}`);
       $('#profile-modal').hidden = true;
       await renderProfilesList();
     } catch (err) {
@@ -1714,7 +1683,7 @@ async function submitAddCamera() {
     }
     await pollAddJob(accept.job_id);
   } catch (err) {
-    log.innerHTML = `<li class="is-error">submit failed: ${err.message}</li>`;
+    log.innerHTML = `<li class="is-error">submit failed: ${escapeHtml(err.message)}</li>`;
     $('#add-submit').disabled = false;
     $('#add-cancel').disabled = false;
     addModalState.locked = false;
@@ -1729,7 +1698,7 @@ async function pollAddJob(jobId) {
     let job;
     try { job = await api('GET', `/api/jobs/${encodeURIComponent(jobId)}`); }
     catch (e) {
-      log.innerHTML += `<li class="is-error">poll failed: ${e.message}</li>`;
+      log.innerHTML += `<li class="is-error">poll failed: ${escapeHtml(e.message)}</li>`;
       break;
     }
     // Render the log: every line a list item; mark the last "running" one as is-active.
@@ -2022,7 +1991,7 @@ function render() {
     renderCompareBar();
     $('#runstrip').classList.toggle('is-active', state.cameras.some(c => c.state === 'running'));
     const rows = state.scope ? state.runs.filter(r => r.cam === state.scope) : state.runs;
-    $('#history-meta').innerHTML = `<strong>${rows.length}</strong> runs · scope: <strong>${state.scope ? (state.cameras.find(c => c.id === state.scope)?.name || state.scope) : 'all cameras'}</strong>`;
+    $('#history-meta').innerHTML = `<strong>${rows.length}</strong> runs · scope: <strong>${escapeHtml(state.scope ? (state.cameras.find(c => c.id === state.scope)?.name || state.scope) : 'all cameras')}</strong>`;
     $('#chart-meta').innerHTML = `last <strong>14d</strong> · <strong>${state.scope ? 1 : state.cameras.length}</strong> camera${state.scope ? '' : 's'}`;
   }
 }

@@ -1,26 +1,28 @@
 # axperf
 
-> On-demand network performance test between an Axis device and an AXIS Camera Station server.
+> Network testing and timestamp-based latency monitoring between Axis devices and a Windows diagnostics host.
+
+**0.4.0 test kit:** hardened test lifecycle, bounded history, one-second image-age warnings, and optional recovery of axperf-owned probe sessions. Start with the [monitoring guide](docs/monitoring-guide.md), [validation results](docs/fixes-and-validation.md), and [latency investigation plan](docs/latency-investigation.md). Existing ACS Pro/phone display latency requires viewer instrumentation; the independent RTSP probe measures arrival age.
 
 `axperf` is a paired tool:
 
 - **Camera-side ACAP** (`src/acap/`) — a single-purpose Native ACAP that bundles `iperf3` and exposes a tiny REST API. The camera UI is read-only status; all tests are driven from the server tool.
-- **Server-side companion** (`src/server-net/`) — a single .NET 8 self-contained `axperf-server.exe` (~50 MB) that runs on the AXIS Camera Station Windows VM. It hosts a local web UI, registers cameras, auto-installs the ACAP, runs preset or custom test profiles, keeps run history, schedules recurring runs, and lets you compare any two runs side-by-side.
+- **Server-side companion** (`src/server-net/`) — a single .NET 10 self-contained `axperf-server.exe` (~50 MB) that runs on the AXIS Camera Station Windows VM. It hosts a local web UI, registers cameras, auto-installs the ACAP, runs preset or custom test profiles, keeps run history, schedules recurring runs, and lets you compare any two runs side-by-side.
 
 The point: **measure the network between the two endpoints that actually exchange the production stream**, not between any laptop and any server.
 
 ## Status
 
-- **v1**, in active use on a couple of cameras at MRDN Labs (Q3538-SLVE on AXIS OS 12.9.57; P3748-PLVE on AXIS OS 12.1.65).
+- **0.4.0 test build**, validated on Q3538-SLVE / AXIS OS 12.11.77. Earlier 0.3.x builds were also used on P3748-PLVE. See the validation notes for the exact scope.
 - **Tested end-to-end**:
   - Live install via the web UI's Add Camera modal, including step-by-step progress (handles the camera's ~28 s async install on older firmware)
   - Live install on a fresh-uninstall path with the camera quirks worked around (multipart name quoting, silent-failure retry, post-upload `applications/list.cgi` polling before start)
-  - Quick / Standard / Thorough runs producing a JSON+Markdown report per run, byte-compatible with the legacy PowerShell tool's schema
+  - Quick / Standard / Thorough runs producing a JSON+Markdown report per run, using the `axperf-report/1` shape with additional run ids and diagnostics
   - Tag + notes inline-editable on the run-detail page with `<datalist>`-backed suggestions
   - Compare 2 view: pick two runs from the history table → side-by-side per-leg deltas with regression/improvement coloring
   - Schedules CRUD via the camera's `···` menu → live Windows Task Scheduler entries
   - CLI mode (`axperf-server.exe --camera ... --profile ...`) preserved for scripting
-- **Not yet** (see *Open work* below): live PMTU probe leg, on-camera `pcapdump` trigger, bidirectional camera-initiated tests.
+- **Not yet** (see *Open work* below): live PMTU probe leg, integrations into existing ACS/phone renderers, bidirectional camera-initiated tests.
 
 ## Architecture
 
@@ -57,7 +59,8 @@ See `docs/architecture.md` for the original design and `docs/findings.md` for th
 ### 1. Build everything
 
 ```bash
-./scripts/build-server.sh   # builds both .eaps + axperf-server.exe
+.\scripts\build.ps1       # Windows: both .eaps, self-contained .exe and test-kit ZIP
+# WSL: ./scripts/build-server.sh
 ```
 
 Outputs:
@@ -88,7 +91,7 @@ Click **+ Add camera** → fill in IP, username (defaults to `root`), password, 
 ✓ axperf registered (Status=Stopped)
 ✓ Starting axperf…
 ✓ Verifying ACAP responds to /api/version (up to 30 s)…
-✓ Installed axperf 0.3.1 — healthy
+✓ Installed axperf 0.4.0 — healthy
 ```
 
 Credential is DPAPI-encrypted at `%APPDATA%\axperf\devices.json`.
@@ -157,7 +160,7 @@ Output JSON/Markdown files use the v0 `axperf-report/1` schema for compatibility
 
 ## Camera-side details
 
-The ACAP exposes six endpoints under `https://<device>/local/axperf/api/` (admin auth via the manifest's `reverseProxy`):
+The ACAP exposes eight endpoints under `https://<device>/local/axperf/api/` (admin auth via the manifest's `reverseProxy`):
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -165,7 +168,9 @@ The ACAP exposes six endpoints under `https://<device>/local/axperf/api/` (admin
 | GET | /version | Capabilities, iperf3 path/availability |
 | POST | /run | `{port, duration_s}` → 202 with `run_id`, or 409 busy |
 | GET | /status | Current state (`idle`/`arming`/`running`/`done`/`error`/`aborted`) |
-| POST | /abort | Hard-stop the in-flight run (idempotent) |
+| POST | /abort | `{run_id}`: cancel only the owning in-flight run |
+| GET | /clock | Precise UTC and monotonic clocks for calibration |
+| GET | /metrics | Clock, available memory, load and own-process resource samples |
 | GET | /result | Last result, with the iperf3 -J output as nested JSON |
 
 The web page at `https://<device>/local/axperf/` is a read-only status view — no start/abort buttons. All tests are initiated from the server tool.
@@ -194,7 +199,7 @@ The web page at `https://<device>/local/axperf/` is a read-only status view — 
 │   │   └── app/{axperf.c, iperf_runner.c, manifest.json, html/index.html}
 │   ├── server/                  — legacy PowerShell companion (kept as fallback)
 │   │   └── axperf-server.ps1
-│   └── server-net/              — v1 .NET 8 self-contained companion
+│   └── server-net/              — v1 .NET 10 self-contained companion
 │       ├── Axperf.Server.csproj
 │       ├── Program.cs
 │       ├── Acap/                — AcapInstaller (probe → upload-poll-start-verify)
@@ -225,7 +230,7 @@ What does NOT carry over (intentionally):
 ## Limitations / known gotchas
 
 - **Camera-side reverse proxy currently requires admin auth for all endpoints.** Future tier-split: viewer for `/health` + `/status`, admin for `/run` + `/abort`.
-- **Multi-camera concurrent runs** aren't implemented — runs are sequential per the toolbar's "Run Quick on all" button (when present).
+- **Run all** launches concurrent network tests, up to 16 active jobs with one per device. They compete for shared link capacity; use them as explicit load tests, not background monitoring.
 - **Bidirectional camera-initiated tests** are explicitly out of scope. The camera-side button was deliberately removed; all tests originate from the server companion.
 - **First upload after an uninstall** sometimes flakes silently on AXIS OS 12.1; the installer retries automatically. Verified on AXIS OS 12.1.65.
 - **`cygwin1.dll`** (used by the embedded Cygwin-built iperf3.exe) sometimes trips Defender heuristics. Bootstrap extracts to a stable path (`%LOCALAPPDATA%\axperf\bin\`) so a one-time exclusion fixes it for good.
@@ -235,9 +240,9 @@ What does NOT carry over (intentionally):
 In rough priority order:
 
 - **Wire `default_profile_id` into the dashboard's "Run all" button**, so a hypothetical "test all my cameras" action uses the right profile.
-- **Multi-camera concurrent runs** — toolbar action that fires a profile against every healthy camera in parallel.
+- **Viewer integrations** — associate source timestamps with the actual frame rendered in ACS Pro and supported phone clients.
 - **PMTU probe leg** — detect path-MTU black-holes (a common cause of mid-stream failures on WAN links).
-- **On-camera `pcapdump` trigger** from the run-detail page — fetch the camera's built-in 60 s capture endpoint as a "live fire" reference.
+- **Longer field validation** — compare persistent customer streams against fresh probes and validate recovery methods independently.
 - **Per-device cert-trust override UI** — currently only settable on Add Camera; no edit affordance afterward.
 - **Multi-language label support** — the design system tolerates it but no strings are externalized yet.
 - **Signed ACAP packaging** so customers can install without flipping `AllowUnsigned` on each device.

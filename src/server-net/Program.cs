@@ -178,12 +178,6 @@ if (args.Length >= 3 && args[0] == "--run")
     await Axperf.Server.Web.WebApp.RunAsync(port, openBrowser);
     return 0;
 }
-Console.WriteLine($"iperf3.exe   : {AppPaths.Iperf3Exe} (exists={File.Exists(AppPaths.Iperf3Exe)})");
-Console.WriteLine($"eap aarch64  : {AppPaths.EapForArch("aarch64")} (exists={File.Exists(AppPaths.EapForArch("aarch64"))})");
-Console.WriteLine($"eap armv7hf  : {AppPaths.EapForArch("armv7hf")} (exists={File.Exists(AppPaths.EapForArch("armv7hf"))})");
-
-return 0;
-
 internal static class ThisAssembly
 {
     public static string Version =>

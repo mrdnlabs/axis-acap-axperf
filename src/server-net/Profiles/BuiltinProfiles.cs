@@ -30,14 +30,14 @@ public static class BuiltinProfiles
     {
         Id = "standard",
         Name = "Standard",
-        Description = "TCP fwd/rev (single + 4-parallel) + UDP at production bitrate. ~3 min.",
+        Description = "TCP in both directions + camera-to-Windows UDP at production bitrate. ~3 min.",
         Legs = new[]
         {
             new ProfileLeg { Name = "tcp_forward",      Kind = LegKind.Tcp, DurationS = 20 },
             new ProfileLeg { Name = "tcp_reverse",      Kind = LegKind.Tcp, DurationS = 20, Reverse = true },
             new ProfileLeg { Name = "tcp_forward_p4",   Kind = LegKind.Tcp, DurationS = 20, Parallel = 4 },
             new ProfileLeg { Name = "tcp_reverse_p4",   Kind = LegKind.Tcp, DurationS = 20, Parallel = 4, Reverse = true },
-            new ProfileLeg { Name = $"udp_{udpBitrate}",Kind = LegKind.Udp, DurationS = 30, Bitrate = udpBitrate },
+            new ProfileLeg { Name = $"udp_uplink_{udpBitrate}",Kind = LegKind.Udp, DurationS = 30, Bitrate = udpBitrate, Reverse = true },
         }
     };
 
@@ -55,9 +55,9 @@ public static class BuiltinProfiles
                 new ProfileLeg { Name = "tcp_reverse",        Kind = LegKind.Tcp, DurationS = 30, Reverse = true },
                 new ProfileLeg { Name = "tcp_forward_p4",     Kind = LegKind.Tcp, DurationS = 30, Parallel = 4 },
                 new ProfileLeg { Name = "tcp_reverse_p4",     Kind = LegKind.Tcp, DurationS = 30, Parallel = 4, Reverse = true },
-                new ProfileLeg { Name = $"udp_{udpBitrate}",  Kind = LegKind.Udp, DurationS = 30, Bitrate = udpBitrate },
-                new ProfileLeg { Name = $"udp_{udpBitrate}_R",Kind = LegKind.Udp, DurationS = 30, Bitrate = udpBitrate, Reverse = true },
-                new ProfileLeg { Name = $"udp_{bumped}",      Kind = LegKind.Udp, DurationS = 30, Bitrate = bumped },
+                new ProfileLeg { Name = $"udp_uplink_{udpBitrate}",  Kind = LegKind.Udp, DurationS = 30, Bitrate = udpBitrate, Reverse = true },
+                new ProfileLeg { Name = $"udp_downlink_{udpBitrate}",Kind = LegKind.Udp, DurationS = 30, Bitrate = udpBitrate },
+                new ProfileLeg { Name = $"udp_uplink_{bumped}",      Kind = LegKind.Udp, DurationS = 30, Bitrate = bumped, Reverse = true },
                 new ProfileLeg { Name = "tcp_forward_60s",    Kind = LegKind.Tcp, DurationS = 60 },
             }
         };
@@ -73,12 +73,6 @@ public static class BuiltinProfiles
     /// <summary>"8M" → "12M" at 1.5x; preserve the suffix.</summary>
     public static string BumpBitrate(string b, double factor)
     {
-        if (string.IsNullOrEmpty(b)) return b;
-        var i = 0;
-        while (i < b.Length && (char.IsDigit(b[i]) || b[i] == '.')) i++;
-        if (i == 0) return b;
-        var num = double.Parse(b[..i], System.Globalization.CultureInfo.InvariantCulture);
-        var suffix = b[i..];
-        return $"{num * factor:0.##}{suffix}";
+        return Bitrate.Scale(b, factor);
     }
 }

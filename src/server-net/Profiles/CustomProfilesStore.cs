@@ -81,19 +81,27 @@ public sealed class CustomProfilesStore
 
     private static void Validate(CustomProfile p)
     {
-        if (string.IsNullOrWhiteSpace(p.Id))
+        if(p.Legs?.Any(l=>l is null)==true)throw new ArgumentException("Each profile leg must be an object");
+        if((p.Name?.Length ?? 0)>128 || (p.Description?.Length ?? 0)>2048 || p.Legs?.Any(l=>l.Name?.Length>128)==true) throw new ArgumentException("Profile field too long");
+        if (!Axperf.Server.Storage.SafeStorage.IsId(p.Id))
             throw new ArgumentException("id is required");
+        p.Name=string.IsNullOrWhiteSpace(p.Name)?p.Id:p.Name.Trim();
         if (BuiltinProfiles.ById(p.Id) is not null)
             throw new ArgumentException($"id '{p.Id}' is reserved by a built-in profile");
         if (p.Legs is null || p.Legs.Count == 0)
             throw new ArgumentException("at least one leg is required");
+        if (p.Legs.Count > 32) throw new ArgumentException("at most 32 legs are allowed");
+        if (p.Legs.Select(l => l.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != p.Legs.Count) throw new ArgumentException("leg names must be unique");
         foreach (var l in p.Legs)
         {
+            if (l.Kind == LegKind.Udp) l.Bitrate = Bitrate.Validate(l.Bitrate ?? "8M");
             if (l.DurationS <= 0 || l.DurationS > 600)
                 throw new ArgumentException("each leg duration must be 1..600 seconds");
             if (l.Parallel < 1 || l.Parallel > 16)
                 throw new ArgumentException("each leg parallel must be 1..16");
         }
+        if(p.Legs.Sum(l=>(long)l.DurationS)>3600 || p.Legs.Sum(l=>(long)l.DurationS*l.Parallel)>12000)
+            throw new ArgumentException("Profile exceeds the one-hour / 12,000 stream-second report budget; use the latency monitor for long observations");
     }
 
     private void Load()
@@ -117,10 +125,7 @@ public sealed class CustomProfilesStore
     {
         AppPaths.EnsureCreated();
         var path = AppPaths.Roaming + "/profiles.json";
-        var tmp = path + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(_profiles, s_json));
-        if (File.Exists(path)) File.Replace(tmp, path, path + ".bak");
-        else File.Move(tmp, path);
+        Axperf.Server.Storage.SafeStorage.AtomicWrite(path, JsonSerializer.Serialize(_profiles, s_json));
     }
 }
 

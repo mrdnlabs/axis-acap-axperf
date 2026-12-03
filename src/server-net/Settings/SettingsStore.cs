@@ -38,7 +38,7 @@ public sealed class SettingsStore
                 throw new ArgumentException("default_iperf_port must be 1024..65535");
             if (string.IsNullOrWhiteSpace(updated.DefaultUdpBitrate))
                 updated.DefaultUdpBitrate = "8M";
-            updated.DefaultUdpBitrate = updated.DefaultUdpBitrate.Trim();
+            updated.DefaultUdpBitrate = Axperf.Server.Profiles.Bitrate.Validate(updated.DefaultUdpBitrate);
             if (string.IsNullOrWhiteSpace(updated.DefaultProfileId))
                 updated.DefaultProfileId = "quick";
             updated.DefaultProfileId = updated.DefaultProfileId.Trim().ToLowerInvariant();
@@ -52,10 +52,8 @@ public sealed class SettingsStore
 
             AppPaths.EnsureCreated();
             var path = AppPaths.SettingsJson;
-            var tmp  = path + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(updated, s_json));
-            if (File.Exists(path)) File.Replace(tmp, path, path + ".bak");
-            else File.Move(tmp, path);
+            using var disk=Axperf.Server.Storage.SafeStorage.Acquire("settings",TimeSpan.FromSeconds(5));
+            Axperf.Server.Storage.SafeStorage.AtomicWrite(path,JsonSerializer.Serialize(updated,s_json));
 
             _current = updated;
             return _current;
@@ -70,7 +68,7 @@ public sealed class SettingsStore
         {
             var json = File.ReadAllText(path);
             var parsed = JsonSerializer.Deserialize<AppSettings>(json, s_json);
-            if (parsed is not null) _current = parsed;
+            if (parsed is not null) { parsed.DefaultUdpBitrate=Axperf.Server.Profiles.Bitrate.Validate(parsed.DefaultUdpBitrate); _current=parsed; }
         }
         catch
         {

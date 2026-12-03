@@ -1,441 +1,148 @@
-/*
- * axperf — Network Performance Testing ACAP
- * Copyright (c) 2026 MRDN Labs — MIT License
- *
- * Single-purpose utility ACAP that runs an iperf3 server on demand against a
- * paired Windows companion on the AXIS Camera Station host, so the operator
- * can characterize the link between the two endpoints that exchange the
- * production stream (throughput, RTT, jitter, loss).
- *
- * REST API (always under reverse-proxy path /local/axperf/api/...):
- *
- *   GET  /api/health        — liveness / version / uptime
- *   GET  /api/version       — capabilities & build info
- *   POST /api/run           — start an iperf3 -s --one-off run
- *                             body (optional JSON): {"port":5201,"duration_s":30}
- *                             returns 202 with run_id, or 409 if busy
- *   GET  /api/status        — current state + run_id + iperf3 path info
- *   POST /api/abort         — terminate any running test (idempotent)
- *   GET  /api/result        — last result (state + iperf3 -J JSON if done)
- *
- * The iperf3 binary ships in /usr/local/packages/axperf/bin/iperf3 (i.e.
- * relative to the ACAP install dir, "bin/iperf3").
- */
-
+#define _POSIX_C_SOURCE 200809L
 #include "civetweb.h"
+#include "cjson.h"
 #include "iperf_runner.h"
-
-#include <errno.h>
+#include <dirent.h>
+#include <math.h>
 #include <signal.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <syslog.h>
 #include <time.h>
 #include <unistd.h>
-
-#define APP_NAME    "axperf"
-#define APP_VERSION "0.3.1"
-#define LISTEN_PORT "8083"
-#define PROXY_PFX   "/local/" APP_NAME "/api"
-#define TAG         APP_NAME
-#define IPERF3_PATH_REL "lib/iperf3"
-#define DEFAULT_TEST_PORT 5201
-
-static volatile sig_atomic_t g_running = 1;
-static time_t                g_started_at;
-static char                  g_install_dir[512];
-static char                  g_iperf3_path[640];
-
-/* ---------- helpers --------------------------------------------------- */
-
-static void
-handle_signal(int sig)
+#define APP_VERSION "0.4.0"
+static volatile sig_atomic_t running = 1;
+static time_t started;
+static char iperf_path[768];
+static void stop_signal(int sig) { (void)sig; running = 0; }
+static void send_object(struct mg_connection *conn, int status, cJSON *obj)
 {
-    (void)sig;
-    g_running = 0;
+    char *text = obj ? cJSON_PrintUnformatted(obj) : NULL;
+    if (!text) { mg_send_http_error(conn, 500, "%s", "allocation failed"); cJSON_Delete(obj); return; }
+    mg_printf(conn, "HTTP/1.1 %d Response\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n%s", status, strlen(text), text);
+    cJSON_free(text); cJSON_Delete(obj);
 }
-
-/* Resolve the absolute path to the ACAP's installation directory. */
-static void
-resolve_install_dir(char *out, size_t sz)
+static int fail(struct mg_connection *conn, int status, const char *msg)
 {
-    char  link[64];
-    snprintf(link, sizeof(link), "/proc/%d/exe", getpid());
-    char  path[512];
-    ssize_t n = readlink(link, path, sizeof(path) - 1);
-    if (n <= 0) {
-        snprintf(out, sz, ".");
-        return;
-    }
-    path[n] = '\0';
-    /* strip /<exe-name> from end */
-    char *slash = strrchr(path, '/');
-    if (slash) *slash = '\0';
-    snprintf(out, sz, "%s", path);
+    cJSON *obj = cJSON_CreateObject(); cJSON_AddStringToObject(obj, "error", msg); send_object(conn, status, obj); return 1;
 }
-
-static void
-send_json(struct mg_connection *conn, int status, const char *json)
+static cJSON *read_object(struct mg_connection *conn)
 {
-    size_t len = strlen(json);
-    if (status == 200 || status == 202) {
-        char hdr[128];
-        snprintf(hdr, sizeof(hdr),
-                 "HTTP/1.1 %d %s\r\n"
-                 "Content-Type: application/json\r\n"
-                 "Content-Length: %zu\r\n"
-                 "Connection: close\r\n\r\n",
-                 status,
-                 status == 200 ? "OK" : "Accepted",
-                 len);
-        mg_write(conn, hdr, strlen(hdr));
-        mg_write(conn, json, len);
-    } else {
-        char hdr[128];
-        snprintf(hdr, sizeof(hdr),
-                 "HTTP/1.1 %d Error\r\n"
-                 "Content-Type: application/json\r\n"
-                 "Content-Length: %zu\r\n"
-                 "Connection: close\r\n\r\n",
-                 status, len);
-        mg_write(conn, hdr, strlen(hdr));
-        mg_write(conn, json, len);
-    }
-}
-
-static const char *
-state_str(ipr_state_t s)
-{
-    switch (s) {
-    case IPR_STATE_IDLE:    return "idle";
-    case IPR_STATE_ARMING:  return "arming";
-    case IPR_STATE_RUNNING: return "running";
-    case IPR_STATE_DONE:    return "done";
-    case IPR_STATE_ERROR:   return "error";
-    case IPR_STATE_ABORTED: return "aborted";
-    }
-    return "unknown";
-}
-
-/* Naive JSON-string escape; small payloads only. */
-static void
-json_escape(char *dst, size_t dst_sz, const char *src)
-{
-    size_t o = 0;
-    if (!src) { if (dst_sz) dst[0] = '\0'; return; }
-    for (size_t i = 0; src[i] && o + 6 < dst_sz; i++) {
-        unsigned char c = (unsigned char)src[i];
-        if (c == '"' || c == '\\') { dst[o++] = '\\'; dst[o++] = c; }
-        else if (c == '\n') { dst[o++] = '\\'; dst[o++] = 'n'; }
-        else if (c == '\r') { dst[o++] = '\\'; dst[o++] = 'r'; }
-        else if (c == '\t') { dst[o++] = '\\'; dst[o++] = 't'; }
-        else if (c < 0x20)  { o += (size_t)snprintf(dst + o, dst_sz - o,
-                                                    "\\u%04x", c); }
-        else { dst[o++] = (char)c; }
-    }
-    dst[o] = '\0';
-}
-
-/* Read the full request body into a NUL-terminated heap buffer. */
-static char *
-read_body(struct mg_connection *conn, size_t cap)
-{
-    char *buf = malloc(cap + 1);
-    if (!buf) return NULL;
-    int rd = mg_read(conn, buf, cap);
-    if (rd < 0) { free(buf); return NULL; }
-    buf[rd] = '\0';
-    return buf;
-}
-
-/* Tiny JSON int extractor: looks for `"key": <int>`.  Returns def on miss.
- * We don't take a JSON dependency just for one or two fields. */
-static int
-json_int_field(const char *body, const char *key, int def)
-{
-    if (!body) return def;
-    char  needle[64];
-    snprintf(needle, sizeof(needle), "\"%s\"", key);
-    const char *p = strstr(body, needle);
-    if (!p) return def;
-    p += strlen(needle);
-    while (*p == ' ' || *p == ':' || *p == '\t') p++;
-    int v;
-    if (sscanf(p, "%d", &v) == 1) return v;
-    return def;
-}
-
-/* ---------- handlers -------------------------------------------------- */
-
-static int
-handler_health(struct mg_connection *conn, void *cbdata)
-{
-    (void)cbdata;
-    char  buf[256];
-    long  uptime_s = (long)(time(NULL) - g_started_at);
-    snprintf(buf, sizeof(buf),
-             "{\"status\":\"ok\",\"app\":\"%s\",\"version\":\"%s\","
-             "\"uptime_s\":%ld}",
-             APP_NAME, APP_VERSION, uptime_s);
-    send_json(conn, 200, buf);
-    return 1;
-}
-
-static int
-handler_version(struct mg_connection *conn, void *cbdata)
-{
-    (void)cbdata;
-    char  esc[640];
-    json_escape(esc, sizeof(esc), g_iperf3_path);
-    char  buf[1024];
-    int   iperf_ok = (access(g_iperf3_path, X_OK) == 0);
-    snprintf(buf, sizeof(buf),
-             "{\"app\":\"%s\",\"version\":\"%s\","
-             "\"iperf3_path\":\"%s\",\"iperf3_executable\":%s,"
-             "\"capabilities\":[\"health\",\"version\",\"run\","
-             "\"status\",\"abort\",\"result\"]}",
-             APP_NAME, APP_VERSION, esc, iperf_ok ? "true" : "false");
-    send_json(conn, 200, buf);
-    return 1;
-}
-
-static int
-handler_run(struct mg_connection *conn, void *cbdata)
-{
-    (void)cbdata;
     const struct mg_request_info *ri = mg_get_request_info(conn);
-
-    if (!ri->request_method ||
-        (strcmp(ri->request_method, "POST") != 0 &&
-         strcmp(ri->request_method, "PUT") != 0)) {
-        send_json(conn, 405,
-                  "{\"error\":\"method_not_allowed\","
-                  "\"hint\":\"POST /api/run\"}");
-        return 1;
-    }
-
-    char *body = read_body(conn, 4096);
-    int port = json_int_field(body, "port", DEFAULT_TEST_PORT);
-    int dur  = json_int_field(body, "duration_s", 30);
-    free(body);
-
-    ipr_config_t cfg = {
-        .port = port, .duration_s = dur, .bind_only_lan = 0
-    };
-    char run_id[64] = {0};
-    int rc = ipr_start(&cfg, run_id, sizeof(run_id));
-    if (rc == -2) {
-        send_json(conn, 409,
-                  "{\"error\":\"busy\",\"hint\":\"abort the current run first\"}");
-        return 1;
-    }
-    if (rc != 0) {
-        char buf[128];
-        snprintf(buf, sizeof(buf),
-                 "{\"error\":\"start_failed\",\"code\":%d}", rc);
-        send_json(conn, 500, buf);
-        return 1;
-    }
-
-    char buf[256];
-    snprintf(buf, sizeof(buf),
-             "{\"accepted\":true,\"run_id\":\"%s\",\"port\":%d,"
-             "\"duration_s\":%d,\"state\":\"arming\"}",
-             run_id, port, dur);
-    send_json(conn, 202, buf);
-    syslog(LOG_INFO, "run accepted: id=%s port=%d", run_id, port);
-    return 1;
+    if (ri->content_length <= 0 || ri->content_length > 4096) return NULL;
+    char body[4097]; size_t total = 0, want = (size_t)ri->content_length;
+    while (total < want) { int n = mg_read(conn, body + total, want - total); if (n <= 0) return NULL; total += (size_t)n; }
+    body[total] = '\0';
+    cJSON *obj = cJSON_ParseWithOpts(body, NULL, 1);
+    if (!cJSON_IsObject(obj)) { cJSON_Delete(obj); return NULL; }
+    return obj;
 }
-
-static int
-handler_status(struct mg_connection *conn, void *cbdata)
+static int integer_field(cJSON *body, const char *key, int def, int low, int high)
 {
-    (void)cbdata;
-    ipr_result_t r;
-    ipr_snapshot(&r);
-    char  err_esc[300];
-    json_escape(err_esc, sizeof(err_esc), r.error);
-    char  buf[1024];
-    snprintf(buf, sizeof(buf),
-             "{\"state\":\"%s\",\"run_id\":\"%s\",\"port\":%d,"
-             "\"started_at\":%ld,\"ended_at\":%ld,"
-             "\"exit_code\":%d,\"signal\":%d,"
-             "\"has_result\":%s,\"error\":\"%s\"}",
-             state_str(r.state),
-             r.run_id[0] ? r.run_id : "",
-             r.port,
-             (long)r.started_at, (long)r.ended_at,
-             r.exit_code, r.signal,
-             (r.json && r.json_len) ? "true" : "false",
-             err_esc);
-    send_json(conn, 200, buf);
-    ipr_result_free(&r);
-    return 1;
+    cJSON *v = cJSON_GetObjectItemCaseSensitive(body, key);
+    if (!v) return def;
+    if (!cJSON_IsNumber(v) || !isfinite(v->valuedouble) || v->valuedouble < low || v->valuedouble > high || v->valuedouble - floor(v->valuedouble) > 0) return -1;
+    return (int)v->valuedouble;
 }
-
-static int
-handler_abort(struct mg_connection *conn, void *cbdata)
+static const char *state_name(ipr_state_t state)
 {
-    (void)cbdata;
-    int rc = ipr_abort();
-    if (rc == 0) {
-        send_json(conn, 200,
-                  "{\"aborted\":true,\"hint\":\"poll /api/status\"}");
-    } else {
-        send_json(conn, 200,
-                  "{\"aborted\":false,\"reason\":\"no run in flight\"}");
-    }
-    return 1;
+    switch (state) {
+    case IPR_STATE_IDLE: return "idle"; case IPR_STATE_ARMING: return "arming";
+    case IPR_STATE_RUNNING: return "running"; case IPR_STATE_DONE: return "done";
+    case IPR_STATE_ERROR: return "error"; case IPR_STATE_ABORTED: return "aborted";
+    } return "unknown";
 }
-
-/*
- * /api/result returns a wrapper JSON whose `iperf3` field carries the raw
- * iperf3 -J output as a nested object.  We emit headers, then write
- * `{"state":"done", ..., "iperf3":` then the iperf3 buffer (which is itself
- * a JSON object) then `}`.  This lets the Windows companion just pull the
- * iperf3 sub-object straight without re-serializing.
- */
-static int
-handler_result(struct mg_connection *conn, void *cbdata)
+static int route(struct mg_connection *conn, void *data)
 {
-    (void)cbdata;
-    ipr_result_t r;
-    ipr_snapshot(&r);
-
-    char err_esc[300];
-    json_escape(err_esc, sizeof(err_esc), r.error);
-
-    char head[1024];
-    int  hlen = snprintf(head, sizeof(head),
-        "{\"state\":\"%s\",\"run_id\":\"%s\",\"port\":%d,"
-        "\"started_at\":%ld,\"ended_at\":%ld,"
-        "\"exit_code\":%d,\"signal\":%d,\"error\":\"%s\","
-        "\"iperf3\":",
-        state_str(r.state),
-        r.run_id[0] ? r.run_id : "",
-        r.port,
-        (long)r.started_at, (long)r.ended_at,
-        r.exit_code, r.signal, err_esc);
-
-    const char *body  = (r.json && r.json_len) ? r.json : "null";
-    size_t      blen  = (r.json && r.json_len) ? r.json_len : 4;
-    size_t      total = (size_t)hlen + blen + 1;
-
-    char hdr[256];
-    int  hdlen = snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: application/json\r\n"
-        "Content-Length: %zu\r\n"
-        "Connection: close\r\n\r\n",
-        total);
-    mg_write(conn, hdr,  (size_t)hdlen);
-    mg_write(conn, head, (size_t)hlen);
-    mg_write(conn, body, blen);
-    mg_write(conn, "}",  1);
-
-    ipr_result_free(&r);
-    return 1;
-}
-
-static int
-handler_root(struct mg_connection *conn, void *cbdata)
-{
-    (void)cbdata;
-    mg_send_file(conn, "html/index.html");
-    return 1;
-}
-
-static int
-handler_notfound(struct mg_connection *conn, void *cbdata)
-{
-    (void)cbdata;
+    (void)data;
     const struct mg_request_info *ri = mg_get_request_info(conn);
-    char  buf[512];
-    snprintf(buf, sizeof(buf),
-             "{\"error\":\"not_found\",\"method\":\"%s\",\"uri\":\"%s\","
-             "\"hint\":\"see /api/version for capabilities\"}",
-             ri->request_method ? ri->request_method : "?",
-             ri->local_uri      ? ri->local_uri      : "?");
-    send_json(conn, 404, buf);
-    return 1;
-}
-
-/* ---------- glue ----------------------------------------------------- */
-
-static void
-register_endpoint(struct mg_context *ctx, const char *path,
-                  mg_request_handler handler)
-{
-    char proxy_path[256];
-    mg_set_request_handler(ctx, path, handler, NULL);
-    snprintf(proxy_path, sizeof(proxy_path), "%s%s", PROXY_PFX, path);
-    mg_set_request_handler(ctx, proxy_path, handler, NULL);
-}
-
-int
-main(void)
-{
-    openlog(TAG, LOG_PID, LOG_DAEMON);
-    signal(SIGTERM, handle_signal);
-    signal(SIGINT,  handle_signal);
-
-    g_started_at = time(NULL);
-
-    resolve_install_dir(g_install_dir, sizeof(g_install_dir));
-    snprintf(g_iperf3_path, sizeof(g_iperf3_path),
-             "%s/%s", g_install_dir, IPERF3_PATH_REL);
-
-    syslog(LOG_INFO, "starting %s v%s; install_dir=%s iperf3=%s",
-           APP_NAME, APP_VERSION, g_install_dir, g_iperf3_path);
-
-    if (ipr_init(g_iperf3_path) != 0) {
-        syslog(LOG_WARNING,
-               "iperf3 unavailable at %s — /api/run will fail",
-               g_iperf3_path);
+    const char *path = ri->local_uri ? ri->local_uri : "";
+    const char *prefix = "/local/axperf/api";
+    if (strncmp(path, prefix, strlen(prefix)) == 0) path += strlen(prefix);
+    int post = ri->request_method && strcmp(ri->request_method, "POST") == 0;
+    int get = ri->request_method && strcmp(ri->request_method, "GET") == 0;
+    if (!strcmp(path, "/run")) {
+        if (!post) return fail(conn, 405, "POST required");
+        cJSON *body = read_object(conn);
+        if (!body) return fail(conn, 400, "JSON object (max 4096 bytes) required");
+        ipr_config_t cfg = {.port = integer_field(body, "port", 5201, 1024, 65535), .duration_s = integer_field(body, "duration_s", 30, 1, 600)};
+        cJSON_Delete(body);
+        if (cfg.port < 0 || cfg.duration_s < 0) return fail(conn, 400, "port 1024..65535 and duration_s 1..600 required");
+        char id[64]; int rc = ipr_start(&cfg, id, sizeof(id));
+        if (rc) return fail(conn, rc == -2 ? 409 : 500, rc == -2 ? "busy" : "unable to start iperf");
+        cJSON *obj = cJSON_CreateObject(); cJSON_AddBoolToObject(obj, "accepted", 1);
+        cJSON_AddStringToObject(obj, "run_id", id); cJSON_AddStringToObject(obj, "state", "arming"); send_object(conn, 202, obj); return 1;
     }
-
+    if (!strcmp(path, "/abort")) {
+        if (!post) return fail(conn, 405, "POST required");
+        cJSON *body = read_object(conn);
+        cJSON *id = cJSON_GetObjectItemCaseSensitive(body, "run_id");
+        if (!cJSON_IsString(id) || !id->valuestring[0]) { cJSON_Delete(body); return fail(conn, 400, "run_id required"); }
+        int rc = ipr_abort_run(id->valuestring); cJSON_Delete(body);
+        if (rc < 0) return fail(conn, 409, "run_id does not own current run");
+        cJSON *obj = cJSON_CreateObject(); cJSON_AddBoolToObject(obj, "aborted", rc == 0); send_object(conn, 200, obj); return 1;
+    }
+    if (!get) return fail(conn, 405, "GET required");
+    cJSON *obj = cJSON_CreateObject();
+    if (!strcmp(path, "/health") || !strcmp(path, "/version")) {
+        cJSON_AddStringToObject(obj, "status", "ok"); cJSON_AddStringToObject(obj, "app", "axperf");
+        cJSON_AddStringToObject(obj, "version", APP_VERSION); cJSON_AddNumberToObject(obj, "uptime_s", (double)(time(NULL) - started));
+        cJSON_AddBoolToObject(obj, "iperf3_executable", access(iperf_path, X_OK) == 0);
+        cJSON_AddStringToObject(obj, "iperf3_version", "3.22");
+        cJSON_AddStringToObject(obj, "abort_ownership", "run_id");
+    } else if (!strcmp(path, "/status") || !strcmp(path, "/result")) {
+        ipr_result_t r;
+        int full = !strcmp(path, "/result");
+        if (full) ipr_snapshot(&r); else ipr_snapshot_metadata(&r);
+        cJSON_AddStringToObject(obj, "state", state_name(r.state)); cJSON_AddStringToObject(obj, "run_id", r.run_id);
+        cJSON_AddNumberToObject(obj, "port", r.port); cJSON_AddNumberToObject(obj, "started_at", (double)r.started_at);
+        cJSON_AddNumberToObject(obj, "ended_at", (double)r.ended_at); cJSON_AddNumberToObject(obj, "exit_code", r.exit_code);
+        cJSON_AddNumberToObject(obj, "signal", r.signal); cJSON_AddStringToObject(obj, "error", r.error);
+        cJSON_AddBoolToObject(obj, "has_result", r.json_len > 0);
+        if (full) {
+            cJSON *result = r.json ? cJSON_ParseWithOpts(r.json, NULL, 1) : NULL;
+            cJSON_AddItemToObject(obj, "iperf3", result ? result : cJSON_CreateNull());
+            cJSON_AddBoolToObject(obj, "output_valid", result != NULL);
+            cJSON_AddStringToObject(obj, "stderr", r.stderr_text);
+        }
+        ipr_result_free(&r);
+    } else if (!strcmp(path, "/clock") || !strcmp(path, "/metrics")) {
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+        cJSON_AddNumberToObject(obj, "unix_ms", (double)ts.tv_sec * 1000 + (double)ts.tv_nsec / 1e6);
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        cJSON_AddNumberToObject(obj, "monotonic_ms", (double)ts.tv_sec * 1000 + (double)ts.tv_nsec / 1e6);
+        if (!strcmp(path, "/metrics")) {
+            FILE *fp = fopen("/proc/meminfo", "r"); char line[256]; unsigned long value;
+            if (fp) { while (fgets(line, sizeof(line), fp)) {
+                if (sscanf(line, "MemAvailable: %lu kB", &value) == 1) cJSON_AddNumberToObject(obj, "memory_available_kb", (double)value);
+                if (sscanf(line, "MemTotal: %lu kB", &value) == 1) cJSON_AddNumberToObject(obj, "memory_total_kb", (double)value);
+            } fclose(fp); }
+            fp = fopen("/proc/self/status", "r");
+            if (fp) { while (fgets(line, sizeof(line), fp)) if (sscanf(line, "VmRSS: %lu kB", &value) == 1) cJSON_AddNumberToObject(obj, "acap_rss_kb", (double)value); fclose(fp); }
+            double load; fp = fopen("/proc/loadavg", "r");
+            if (fp) { if (fscanf(fp, "%lf", &load) == 1) cJSON_AddNumberToObject(obj, "load_1m", load); fclose(fp); }
+            DIR *dir = opendir("/proc/self/fd");
+            if (dir) { unsigned count = 0; struct dirent *ent; while ((ent = readdir(dir))) if (ent->d_name[0] != '.') count++; closedir(dir); cJSON_AddNumberToObject(obj, "acap_fds", count); }
+        }
+    } else { cJSON_Delete(obj); return fail(conn, 404, "not_found"); }
+    send_object(conn, 200, obj); return 1;
+}
+int main(void)
+{
+    signal(SIGTERM, stop_signal); signal(SIGINT, stop_signal);
+    started = time(NULL);
+    char exe[640]; ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n <= 0) return EXIT_FAILURE;
+    exe[n] = '\0'; char *slash = strrchr(exe, '/'); if (!slash) return EXIT_FAILURE; *slash = '\0';
+    snprintf(iperf_path, sizeof(iperf_path), "%s/lib/iperf3", exe);
+    if (ipr_init(iperf_path)) return EXIT_FAILURE;
     mg_init_library(0);
-    struct mg_callbacks callbacks = {0};
-    const char         *options[] = {
-        "listening_ports",     LISTEN_PORT,
-        "request_timeout_ms",  "10000",
-        "error_log_file",      "error.log",
-        0
-    };
-    struct mg_context *ctx = mg_start(&callbacks, NULL, options);
-    if (!ctx) {
-        syslog(LOG_ERR, "civetweb start failed on port %s", LISTEN_PORT);
-        return EXIT_FAILURE;
-    }
-
-    register_endpoint(ctx, "/health",  handler_health);
-    register_endpoint(ctx, "/version", handler_version);
-    register_endpoint(ctx, "/run",     handler_run);
-    register_endpoint(ctx, "/status",  handler_status);
-    register_endpoint(ctx, "/abort",   handler_abort);
-    register_endpoint(ctx, "/result",  handler_result);
-
-    /* Root handlers - $ anchors to exact-match in civetweb's pattern
-     * syntax. Without $, "/" is a prefix match that swallows api paths
-     * and serves the HTML page for them. */
-    mg_set_request_handler(ctx, "/$", handler_root, NULL);
-    mg_set_request_handler(ctx, "/local/" APP_NAME "/$", handler_root, NULL);
-    mg_set_request_handler(ctx, "/local/" APP_NAME "/index.html$",
-                           handler_root, NULL);
-
-    /* generic 404 for anything else */
-    mg_set_request_handler(ctx, "**", handler_notfound, NULL);
-
-    syslog(LOG_INFO, "civetweb listening; ready");
-
-    while (g_running) sleep(1);
-
-    syslog(LOG_INFO, "shutting down");
-    ipr_shutdown();
-    mg_stop(ctx);
-    mg_exit_library();
-    closelog();
-    return EXIT_SUCCESS;
+    const char *options[] = {"listening_ports", "127.0.0.1:8083", "request_timeout_ms", "5000", "num_threads", "4", NULL};
+    struct mg_context *ctx = mg_start(NULL, NULL, options);
+    if (!ctx) return EXIT_FAILURE;
+    mg_set_request_handler(ctx, "**", route, NULL);
+    while (running) sleep(1);
+    mg_stop(ctx); /* drain requests before tearing down the runner */
+    ipr_shutdown(); mg_exit_library(); return EXIT_SUCCESS;
 }

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.Versioning;
 using System.Text.Json;
+using Axperf.Server.Storage;
 
 namespace Axperf.Server.Devices;
 
@@ -32,10 +33,10 @@ public sealed class DeviceRegistry
     }
 
     public IReadOnlyList<DeviceRecord> All() =>
-        _byId.Values.OrderBy(d => d.FriendlyName, StringComparer.OrdinalIgnoreCase).ToList();
+        _byId.Values.OrderBy(d => d.FriendlyName, StringComparer.OrdinalIgnoreCase).Select(d=>d.Snapshot()).ToList();
 
     public DeviceRecord? Get(string id) =>
-        _byId.TryGetValue(id, out var r) ? r : null;
+        _byId.TryGetValue(id, out var r) ? r.Snapshot() : null;
 
     /// <summary>
     /// Add or replace a device.  Encrypts <paramref name="plainPassword"/> with
@@ -43,25 +44,37 @@ public sealed class DeviceRegistry
     /// </summary>
     public DeviceRecord Upsert(DeviceRecord rec, string? plainPassword = null)
     {
-        if (string.IsNullOrWhiteSpace(rec.Ip))
+        lock(_gate) {
+        using var disk=SafeStorage.Acquire("devices",TimeSpan.FromSeconds(5));
+        if (string.IsNullOrWhiteSpace(rec.Ip) || rec.Ip.Length>253 || Uri.CheckHostName(rec.Ip)==UriHostNameType.Unknown || rec.Scheme is not ("http" or "https"))
             throw new ArgumentException("ip required", nameof(rec));
+        if(rec.Username.Length>128 || rec.FriendlyName.Length>256 || plainPassword?.Length>4096) throw new ArgumentException("Device field too long");
+        if(rec.ManagementPort is <1 or >65535) throw new ArgumentException("Invalid management port");
+        LoadFromDisk();
         if (string.IsNullOrWhiteSpace(rec.Id))
             rec.Id = MakeIdFromIp(rec.Ip);
         if (string.IsNullOrWhiteSpace(rec.FriendlyName))
             rec.FriendlyName = rec.Ip;
+        if(!SafeStorage.IsId(rec.Id)) throw new ArgumentException("Invalid device id");
+        if(plainPassword is null && _byId.TryGetValue(rec.Id,out var saved)) rec.EncryptedPassword=saved.EncryptedPassword;
         if (plainPassword is not null)
             rec.EncryptedPassword = DpapiSecret.Protect(plainPassword);
 
-        _byId[rec.Id] = rec;
+        _byId[rec.Id] = rec.Snapshot();
         Save();
         return rec;
+        }
     }
 
     public bool Remove(string id)
     {
+        lock(_gate) {
+        using var disk=SafeStorage.Acquire("devices",TimeSpan.FromSeconds(5));
+        LoadFromDisk();
         var ok = _byId.TryRemove(id, out _);
         if (ok) Save();
         return ok;
+        }
     }
 
     /// <summary>Decrypt the password for a given device. Caller must not log it.</summary>
@@ -100,12 +113,8 @@ public sealed class DeviceRegistry
         {
             AppPaths.EnsureCreated();
             var path = AppPaths.DevicesJson;
-            var tmp  = path + ".tmp";
             var arr  = _byId.Values.OrderBy(d => d.Id).ToArray();
-            File.WriteAllText(tmp, JsonSerializer.Serialize(arr, s_json));
-            // Atomic replace (Move with overwrite).
-            if (File.Exists(path)) File.Replace(tmp, path, path + ".bak");
-            else File.Move(tmp, path);
+            SafeStorage.AtomicWrite(path, JsonSerializer.Serialize(arr,s_json));
         }
     }
 }

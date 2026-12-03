@@ -1,85 +1,45 @@
-using System.Collections.Concurrent;
-using System.Runtime.Versioning;
 using System.Text.Json.Serialization;
-using Axperf.Server.Acap;
-using Axperf.Server.Devices;
-using Axperf.Server.Vapix;
-
 namespace Axperf.Server.Web;
 
-/// <summary>
-/// Track in-flight Add-Camera / Reinstall jobs.  Same shape as
-/// <see cref="RunTracker"/> but for device install / probe sequences.
-/// The web client polls <see cref="Get"/> for live step-by-step progress
-/// in the Add Camera modal.
-/// </summary>
-[SupportedOSPlatform("windows")]
-public sealed class InstallJobTracker
+public sealed class InstallJobTracker : IAsyncDisposable
 {
-    private readonly ConcurrentDictionary<string, InstallJob> _jobs = new();
-
-    public InstallJob Start(string label, Func<IProgress<string>, CancellationToken, Task<InstallJobResult>> work)
+    private readonly object gate = new();
+    private readonly Dictionary<string, InstallJob> jobs = new();
+    private readonly List<Task> work = new();
+    private readonly CancellationTokenSource stop = new();
+    public InstallJob Start(string label, Func<IProgress<string>, CancellationToken, Task<InstallJobResult>> action)
     {
-        var jobId = "job-" + DateTime.UtcNow.Ticks;
-        var job = new InstallJob
+        lock (gate)
         {
-            JobId = jobId,
-            Label = label,
-            State = "running",
-            StartedUtc = DateTime.UtcNow,
-        };
-        _jobs[jobId] = job;
-
-        var progress = new Progress<string>(line =>
-        {
-            lock (job.LogLock) job.Log.Add(new InstallJobLogLine(DateTime.UtcNow, line));
-        });
-
-        _ = Task.Run(async () =>
-        {
-            try
+            foreach (var id in jobs.Values.Where(j => j.EndedUtc is not null).OrderByDescending(j => j.EndedUtc).Skip(63).Select(j => j.JobId).ToArray()) jobs.Remove(id);
+            work.RemoveAll(t => t.IsCompleted);
+            if (work.Count >= 4 || stop.IsCancellationRequested) throw new InvalidOperationException("Too many installation jobs");
+            var job = new InstallJob { JobId = "job-" + Guid.NewGuid().ToString("N"), Label = label, State = "running", StartedUtc = DateTime.UtcNow }; jobs.Add(job.JobId, job);
+            var progress = new Progress<string>(s => { lock (gate) { if (job.Log.Count >= 256) job.Log.RemoveAt(0); job.Log.Add(new(DateTime.UtcNow, s)); } });
+            work.Add(Task.Run(async () =>
             {
-                var result = await work(progress, CancellationToken.None);
-                job.State = result.Ok ? "done" : "error";
-                job.Result = result;
-            }
-            catch (Exception ex)
-            {
-                job.State = "error";
-                lock (job.LogLock) job.Log.Add(new InstallJobLogLine(DateTime.UtcNow, "ERR: " + ex.Message));
-                job.Result = new InstallJobResult(false, null, ex.Message);
-            }
-            finally
-            {
-                job.EndedUtc = DateTime.UtcNow;
-            }
-        });
-
-        return job;
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop.Token); deadline.CancelAfter(TimeSpan.FromMinutes(5));
+                try { var result = await action(progress, deadline.Token); lock (gate) { job.Result = result; job.State = result.Ok ? "done" : "error"; } }
+                catch (Exception ex) { lock (gate) { job.State = "error"; job.Result = new(false, null, ex.Message); } }
+                finally { lock (gate) job.EndedUtc = DateTime.UtcNow; }
+            }));
+            return job.Snapshot();
+        }
     }
-
-    public InstallJob? Get(string jobId) =>
-        _jobs.TryGetValue(jobId, out var j) ? j : null;
+    public InstallJob? Get(string id) { lock (gate) return jobs.TryGetValue(id, out var job) ? job.Snapshot() : null; }
+    public void CancelAll() { lock (gate) stop.Cancel(); }
+    public async ValueTask DisposeAsync() { CancelAll(); Task[] tasks; lock (gate) tasks = work.ToArray(); await Task.WhenAll(tasks); stop.Dispose(); }
 }
-
 public sealed class InstallJob
 {
-    [JsonPropertyName("job_id")]    public string JobId { get; set; } = "";
-    [JsonPropertyName("label")]     public string Label { get; set; } = "";
-    [JsonPropertyName("state")]     public string State { get; set; } = "";  // "running"|"done"|"error"
-    [JsonPropertyName("started_utc")] public DateTime StartedUtc { get; set; }
-    [JsonPropertyName("ended_utc")]   public DateTime? EndedUtc { get; set; }
-
-    [JsonIgnore] public object LogLock { get; } = new();
-    [JsonPropertyName("log")]       public List<InstallJobLogLine> Log { get; } = new();
-    [JsonPropertyName("result")]    public InstallJobResult? Result { get; set; }
+    public string JobId { get; set; } = "";
+    public string Label { get; set; } = "";
+    public string State { get; set; } = "";
+    public DateTime StartedUtc { get; set; }
+    public DateTime? EndedUtc { get; set; }
+    public List<InstallJobLogLine> Log { get; set; } = new();
+    public InstallJobResult? Result { get; set; }
+    public InstallJob Snapshot() { var copy = (InstallJob)MemberwiseClone(); copy.Log = Log.ToList(); return copy; }
 }
-
-public sealed record InstallJobLogLine(
-    [property: JsonPropertyName("at")]  DateTime At,
-    [property: JsonPropertyName("msg")] string Msg);
-
-public sealed record InstallJobResult(
-    [property: JsonPropertyName("ok")]      bool Ok,
-    [property: JsonPropertyName("device")]  object? Device,
-    [property: JsonPropertyName("error")]   string? Error);
+public sealed record InstallJobLogLine(DateTime At, string Msg);
+public sealed record InstallJobResult(bool Ok, object? Device, string? Error);

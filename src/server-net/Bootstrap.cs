@@ -22,6 +22,7 @@ public static class Bootstrap
     public static IReadOnlyList<string> ExtractAll()
     {
         AppPaths.EnsureCreated();
+        using var extraction = Storage.SafeStorage.Acquire("bootstrap",TimeSpan.FromSeconds(30));
         var extracted = new List<string>();
 
         // Map of "logical suffix" → destination path.  Resource names from
@@ -104,7 +105,9 @@ public static class Bootstrap
 
         var dir = Path.GetDirectoryName(destPath)!;
         Directory.CreateDirectory(dir);
-        File.WriteAllBytes(destPath, resourceBytes);
+        var temp=destPath+"."+Guid.NewGuid().ToString("N")+".tmp";
+        try {File.WriteAllBytes(temp,resourceBytes);File.Move(temp,destPath,true);}
+        finally {if(File.Exists(temp)) File.Delete(temp);}
         log.Add(destPath);
     }
 }
