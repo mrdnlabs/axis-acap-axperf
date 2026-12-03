@@ -197,6 +197,58 @@ public static class WebApp
             return Results.Json(DeviceDto.From(rec));
         });
 
+        // Stream profiles on the device (e.g. the ones ACS created), so a probe can use production encoder settings.
+        app.MapGet("/api/devices/{id}/stream-profiles", async (string id, CancellationToken ct) =>
+        {
+            var dev = registry.Get(id);
+            if (dev is null) return Results.NotFound();
+            try
+            {
+                using var vapix = VapixClient.ForDevice(dev, registry, TimeSpan.FromSeconds(8));
+                using var doc = await vapix.PostJsonAsync("/axis-cgi/streamprofile.cgi", new { apiVersion = "1.0", method = "list", @params = new { streamProfileName = Array.Empty<object>() } }, ct);
+                var list = doc.RootElement.TryGetProperty("data", out var data) && data.TryGetProperty("streamProfile", out var sp) && sp.ValueKind == JsonValueKind.Array
+                    ? sp.EnumerateArray().Take(100).Select(p => new
+                    {
+                        name = p.TryGetProperty("name", out var n) ? n.GetString() : null,
+                        description = p.TryGetProperty("description", out var d) ? d.GetString() : null,
+                        parameters = p.TryGetProperty("parameters", out var q) ? q.GetString() : null,
+                    }).Where(p => p.name is not null).ToArray()
+                    : [];
+                return Results.Json(list);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+            {
+                return Results.Json(new { error = "Could not list stream profiles: " + ex.Message }, statusCode: 502);
+            }
+        });
+
+        // Finds the HH:MM:SS.ff overlay box on this PC's screen (for the screen-reading monitor method).
+        app.MapPost("/api/screen/locate", (int? output) =>
+        {
+            var index = output ?? 0;
+            if (index is < 0 or > 15) return Results.BadRequest(new { error = "output must be 0..15" });
+            try
+            {
+                using var dup = new Axperf.Server.Monitoring.Screen.DesktopDuplication(index);
+                var reader = Axperf.Server.Monitoring.Screen.OverlayReader.WithDefaultTemplates();
+                for (int attempt = 0; attempt < 10; attempt++)
+                {
+                    var full = dup.Grab(0, 0, dup.Width, dup.Height, 300);
+                    if (full is null) continue;
+                    if (reader.Locate(full) is { } region)
+                    {
+                        var text = reader.Read(full.Crop(region[0], region[1], region[2], region[3]), out var worst);
+                        return Results.Json(new { region, text, confidence_distance = Math.Round(worst, 4), screen = new[] { dup.Width, dup.Height } });
+                    }
+                }
+                return Results.NotFound(new { error = "No HH:MM:SS.ff overlay box found on this screen. Bring the live view to the front, unobstructed." });
+            }
+            catch (System.Runtime.InteropServices.COMException ex)
+            {
+                return Results.Json(new { error = $"Screen capture unavailable (0x{ex.HResult:X8}). Run axperf in the interactive desktop session that shows the viewer." }, statusCode: 503);
+            }
+        });
+
         app.MapPost("/api/devices/{id}/pcap", (string id, int? seconds) => {
             var device=registry.Get(id);
             return device is null ? Results.NotFound() : Results.Json(captures.Start(device,seconds ?? 10),statusCode:202);

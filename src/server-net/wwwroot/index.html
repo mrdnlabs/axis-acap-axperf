@@ -50,19 +50,26 @@
 
       <section class="section" id="latency-monitor">
         <header class="section__head"><h2 class="section__title">Latency monitor</h2><span class="section__meta">1-second warning · recovery optional</span></header>
-        <p class="settings__hint">The RTSP probe measures source-image age on arrival here. It cannot see an ACS or phone display queue. Viewer timing requires an instrumented client. A probe creates one additional video subscription.</p>
+        <p class="settings__hint">The RTSP probe measures source-image age on arrival here. It cannot see an ACS or phone display queue. <strong>Screen</strong> reads the device's <code>%H:%M:%S.%f</code> text overlay off this PC's screen, giving the displayed-frame age of the real viewer (for example an ACS Pro live view). Every monitor also logs stalls (delivery or display pauses and what followed them) and, on the ACS server, ACS's own connections to the device. A probe creates one additional video subscription.</p>
         <form id="monitor-form" class="monitor-form">
           <label class="field"><span class="field__label">Device</span><select class="input" id="monitor-device" required></select></label>
-          <label class="field"><span class="field__label">Timing method</span><select class="input" id="monitor-method"><option value="auto">Axis timestamp, then RTCP</option><option value="rtp_extension">Axis / ONVIF timestamp</option><option value="rtcp">RTCP clock mapping</option><option value="viewer">Instrumented viewer reports</option></select></label>
+          <label class="field"><span class="field__label">Timing method</span><select class="input" id="monitor-method"><option value="auto">Probe: Axis timestamp, then RTCP</option><option value="rtp_extension">Probe: Axis / ONVIF timestamp</option><option value="rtcp">Probe: RTCP clock mapping</option><option value="screen">Screen: read overlay from this PC's viewer</option><option value="viewer">Instrumented viewer reports</option></select></label>
           <label class="field"><span class="field__label">Warn above (seconds)</span><input class="input" id="monitor-threshold" type="number" value="1" min="0.1" max="60" step="0.1" required></label>
-          <label class="field"><span class="field__label">Probe FPS</span><input class="input" id="monitor-fps" type="number" value="5" min="1" max="30" required></label>
-          <label class="field"><span class="field__label">Probe resolution</span><select class="input" id="monitor-resolution"><option>320x180</option><option selected>640x360</option><option>1280x720</option></select></label>
-          <label class="field"><span class="field__label">RTSP port</span><input class="input" id="monitor-port" type="number" value="554" min="1" max="65535" required></label>
-          <label><input type="checkbox" id="monitor-tls"> RTSPS</label>
-          <label><input type="checkbox" id="monitor-recovery"> Automatic probe reconnect</label>
+          <label class="field"><span class="field__label">Stall gap (ms)</span><input class="input" id="monitor-stall" type="number" value="300" min="50" max="10000" step="10" required></label>
+          <label class="field"><span class="field__label">Clock</span><select class="input" id="monitor-clock"><option value="auto">ACAP, else device NTP</option><option value="acap">ACAP only</option><option value="ntp">Device NTP (assumed)</option></select></label>
+          <label class="field monitor-probe"><span class="field__label">Stream profile (optional)</span><input class="input" id="monitor-profile" list="monitor-profiles" placeholder="same as ACS, e.g. ACS_Pro_High_…" maxlength="64"><datalist id="monitor-profiles"></datalist></label>
+          <label class="field monitor-probe"><span class="field__label">Probe FPS</span><input class="input" id="monitor-fps" type="number" value="5" min="1" max="60" required></label>
+          <label class="field monitor-probe"><span class="field__label">Probe resolution</span><input class="input" id="monitor-resolution" list="monitor-resolutions" value="640x360" pattern="[0-9]{2,4}x[0-9]{2,4}" required><datalist id="monitor-resolutions"><option value="320x180"><option value="640x360"><option value="1280x720"><option value="1920x1080"><option value="2592x1944"></datalist></label>
+          <label class="field monitor-probe"><span class="field__label">RTSP port</span><input class="input" id="monitor-port" type="number" value="554" min="1" max="65535" required></label>
+          <label class="monitor-probe"><input type="checkbox" id="monitor-tls"> RTSPS</label>
+          <label class="monitor-probe"><input type="checkbox" id="monitor-audio"> Include audio</label>
+          <label class="monitor-probe"><input type="checkbox" id="monitor-recovery"> Automatic probe reconnect</label>
+          <label class="field monitor-screen" hidden><span class="field__label">Overlay region x,y,w,h</span><input class="input" id="monitor-region" placeholder="auto" pattern="^(auto|[0-9]+,[0-9]+,[0-9]+,[0-9]+)?$"></label>
+          <label class="field monitor-screen" hidden><span class="field__label">Monitor #</span><input class="input" id="monitor-output" type="number" value="0" min="0" max="15"></label>
+          <button class="btn monitor-screen" id="monitor-locate" type="button" hidden>Locate overlay</button>
           <button class="btn btn--primary" id="monitor-start" type="submit">Start monitoring</button>
         </form>
-        <p class="settings__hint">Recovery is off by default. When enabled: confirmed stale age for 5 seconds, at least 60 seconds between reconnects, maximum 3 per hour. Only axperf's probe is reconnected. Precise clock measurements require the updated camera ACAP.</p>
+        <p class="settings__hint">Recovery is off by default. When enabled: confirmed stale age for 5 seconds, at least 60 seconds between reconnects, maximum 3 per hour. Only axperf's probe is reconnected. Precise clock measurements require the updated camera ACAP; without it, the device's NTP state is used with an uncertainty of its NTP offset + 50 ms (assumes this PC follows NTP too). A stream profile probe uses the same encoder settings as that profile's production stream and its full bitrate. Screen reading needs a visible live view with the overlay <code>%H:%M:%S.%f</code> (white on black) and the same time zone on device and PC; run one probe and one screen monitor per device side by side to compare.</p>
         <p id="monitor-error" class="monitor-error" role="alert"></p><div id="monitor-results"></div>
       </section>
 

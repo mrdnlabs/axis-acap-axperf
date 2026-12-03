@@ -2,6 +2,19 @@
 
 Investigation plan, 2026-11-16. The independent probe, viewer-observation input and warning/recovery policy are implemented in 0.4.0; integration into existing ACS/phone renderers remains future work. See the [operator guide](monitoring-guide.md) and [validation results](fixes-and-validation.md).
 
+## Lab findings, 2026-12-03 (I8116-E, AXIS OS 12.11, ACS Pro 6.20 on an S2208)
+
+Measured with an on-screen overlay reader (now the **Screen** method) and RTSP probes; details in the 0.5.0 monitoring guide.
+
+- **No growth from time alone**: 16 h vanilla soak, ACS live view flat (−0.7 ms/h).
+- **The ratchet**: any pause upstream of an *existing* ACS live view (ACS client frozen, AcsService frozen with its sockets open, a brief network hold) leaves that view permanently behind by about the pause length. ACS plays the backlog at 1× and never skips to live. A view already N s behind absorbs shorter pauses; a longer one raises the delay to about its length (high-water mark).
+- **Burst, not loss, at the device**: a stalled RTSP client gets the held frames as a burst on resume (87–108 frames in 1 s at 30 fps); the intercom dropped a client stalled for 30 s. Other clients were unaffected.
+- **Fresh sessions start near live** (0.2–0.3 s): reopening the view, or any reconnect (link bounce, connection reset), cleared a 41 s delay. A device reboot works because it forces this.
+- **Same-profile join**: a new client opening the *same* stream profile as an existing ACS view paused that view ~0.9 s and left it ~0.9 s further behind (2 of 2; a different profile: no effect). An existing RTSP client saw no gap when a newcomer joined, and an ACS view opened while a same-profile client was active started ~1.1 s behind. ~0.9–1.1 s ≈ the 1 s keyframe interval; the mechanism is not yet identified.
+- **Load**: up to 8 extra full-resolution streams capped the encoder at ~25 Mbit/s total and lowered ACS's stream to ~9.5 fps (+60 ms) while active; no lasting effect.
+
+Open question for the field: whether a freshly opened view at an affected site is also delayed (lab: no). That decides between per-session ratchets and a delay held upstream (ingest/device).
+
 ## Known symptom and what it means
 
 Customers report delay accumulating during extended operation, including door/intercom video viewed on phones or PC clients. A device restart has been reported to restore normal latency; the narrower resets that work still need controlled testing. ACS Pro is confirmed as at least one affected application; the actual viewer location and delivery path are not yet known. Recording may keep a stream active continuously.

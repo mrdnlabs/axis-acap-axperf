@@ -2,6 +2,8 @@
 
 > Network testing and timestamp-based latency monitoring between Axis devices and a Windows diagnostics host.
 
+**0.5.0 (server):** per-frame stall/burst detection with "lasting delay" interpretation, production-matching probes (device stream profile, audio), a **Screen** method that measures the displayed-frame age of a real viewer such as ACS Pro by reading the device's time overlay off the screen, passive tracking of ACS's own connections to the device (reconnects; extended TCP statistics when elevated), an NTP-based clock fallback when the ACAP is not installed, and stream-list change events. The camera ACAP is unchanged (0.4.0).
+
 **0.4.0 test kit:** hardened test lifecycle, bounded history, one-second image-age warnings, and optional recovery of axperf-owned probe sessions. Start with the [monitoring guide](docs/monitoring-guide.md), [validation results](docs/fixes-and-validation.md), and [latency investigation plan](docs/latency-investigation.md). Existing ACS Pro/phone display latency requires viewer instrumentation; the independent RTSP probe measures arrival age.
 
 `axperf` is a paired tool:
@@ -238,6 +240,11 @@ What does NOT carry over (intentionally):
 ## Open work
 
 In rough priority order:
+
+- **Camera-side send queue in the ACAP** — sample `/proc/net/tcp` `tx_queue`/retransmits per RTSP/443 peer in `/metrics` (if readable from the sandbox): the device-side view of a stalled receiver. Needs a Docker build to validate.
+- **Through-server fresh-session probe** — open a new stream *via the ACS server* (mobile/web streaming endpoints) and timestamp it, to tell per-session delay from delay held at the server ingest.
+- **Same-profile join experiment** — vary the keyframe interval (`videokeyframeinterval`) and check whether the ~0.9 s join hiccup scales with it.
+- **Monitoring as a Windows service** — survive logoff; the Screen method must still run in the viewer's interactive session.
 
 - **Wire `default_profile_id` into the dashboard's "Run all" button**, so a hypothetical "test all my cameras" action uses the right profile.
 - **Viewer integrations** — associate source timestamps with the actual frame rendered in ACS Pro and supported phone clients.

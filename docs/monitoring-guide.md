@@ -1,4 +1,4 @@
-# axperf 0.4.0 — latency investigation test kit
+# axperf 0.5.0 — latency investigation test kit
 
 This is a diagnostic test package for evaluating growing video delay. It includes the hardened network tester and a timestamp-based latency monitor. It is a foundation for a future customer fix kit, not a verified fix for ACS Pro or a phone client.
 
@@ -18,11 +18,41 @@ Keep the companion running for monitoring. Sessions do not resume after closing/
 | Axis timestamp, then RTCP | Timestamp in ONVIF RTP extension, with RTCP fallback | Independent source-to-probe arrival age; no decoder/render measurement |
 | Axis / ONVIF timestamp | Require source timestamps in the Axis RTP extension | Unsupported/absent timing is unknown, never zero |
 | RTCP clock mapping | Map RTP media time through a recent same-SSRC Sender Report | Depends on the sender's timing semantics; not guaranteed sensor-exposure age |
-| Instrumented viewer reports | Capture and render times associated with the frame displayed by a cooperating client | Requires a real renderer integration. The included `viewer-sample.ps1` submits observations; it cannot extract them from ACS Pro |
+| **Screen** (read overlay from this PC's viewer) | Reads the device's `%H:%M:%S.%f` text overlay off this PC's screen with DXGI Desktop Duplication and timestamps each newly displayed frame with DXGI's present time | Displayed-frame age of the **real viewer** (e.g. ACS Pro), including its decode/render queue. Needs the overlay, a visible live view, and the same time zone on device and PC |
+| Instrumented viewer reports | Capture and render times associated with the frame displayed by a cooperating client | Requires a real renderer integration. The included `viewer-sample.ps1` submits observations |
 
-The probe creates **one additional RTSP/TCP video subscription**, default H.264 at 640×360 / 5 FPS with audio disabled. Match the customer stream's codec/settings where possible while keeping load acceptable. A fresh low-resolution probe can look current while an existing high-resolution ACS or SIP session is delayed; its green status does not clear that session. RTSPS can be selected where supported (default port 322); otherwise RTSP uses port 554.
+The probe creates **one additional RTSP/TCP video subscription**, default H.264 at 640×360 / 5 FPS with audio disabled. Set **Stream profile** to the profile ACS uses (the list is read from the device) to probe with the same encoder settings, at that profile's full bitrate; **Include audio** also subscribes to the audio track. A fresh low-resolution probe can look current while an existing high-resolution ACS or SIP session is delayed; its green status does not clear that session. RTSPS can be selected where supported (default port 322); otherwise RTSP uses port 554.
 
-Probe timing compares source timestamps with a precise authenticated camera clock sample, using half the request round-trip as timing uncertainty. Offset is **camera clock minus observer clock**. Measurements are unknown when that uncertainty exceeds 250 ms, timestamps are absent, or clocks jump. Unknown timing does not enable automatic recovery. Validate timing semantics against a physical clock/counter in view before treating it as full capture-to-display latency.
+> **Lab finding:** opening a new stream on the *same* stream profile as an existing ACS live view paused that ACS view for ~0.9 s and left it ~0.9 s further behind, permanently (a different profile had no effect). A same-profile probe is therefore not free: start it before opening the views you want to observe, or use a different profile.
+
+Probe timing compares source timestamps with a precise authenticated camera clock sample, using half the request round-trip as timing uncertainty. Offset is **camera clock minus observer clock**. Without the 0.4.0 ACAP (for example when unsigned apps are not allowed), **Clock: auto** falls back to the device's NTP state: offset 0, uncertainty = median device NTP offset over the last minute + 50 ms. That is valid only when this PC follows NTP too. Measurements are unknown when uncertainty exceeds 250 ms, timestamps are absent, or clocks jump. Unknown timing does not enable automatic recovery. Validate timing semantics against a physical clock/counter in view before treating it as full capture-to-display latency.
+
+### Screen method setup
+
+1. On the device, add a text overlay with the modifier `%H:%M:%S.%f` (white text on a black background, any position, size large enough to be ≥ ~30 px tall on screen). Dynamic overlay API example: `dynamicoverlay.cgi` method `addText` with `text`, `textColor: white`, `textBGColor: black`. The overlay is visible to every viewer and in recordings.
+2. Open the live view on the PC running axperf (it must run in that interactive desktop session), unobstructed.
+3. Choose **Screen**, select **Locate overlay** (or leave the region empty for automatic), and start. The located box is shown on the card; unreadable crops are saved (rate-limited) into the session folder and included in the evidence export.
+
+Readings are checked for consistency with elapsed display time, so a misread during a reconnect screen is discarded; a genuine jump (the delay collapsing after a reconnect) is accepted once the next reading confirms it.
+
+## Stalls: the trigger that turns into lasting delay
+
+Every monitor counts **every frame** (not one sample per second) and records a **stall** when no frame arrives/appears for at least the stall gap (default 300 ms, and at least 2.5 nominal frame intervals). One second after the stall ends, the record is completed with the burst that followed, the peak age, and the age before vs after:
+
+| Pattern | Interpretation shown |
+| --- | --- |
+| Gap, then many more frames than normal, age back to before | held frames delivered as a burst; age recovered (typical for a probe after a network pause) |
+| Gap, then normal frame rate, age higher by ≈ the gap | paused, then resumed at normal pace without catching up: the delay is now permanent for this session (the ratchet) |
+
+The red line on the chart is each second's worst frame age; the green line is the 1 Hz policy sample.
+
+Lab results that this reproduces: a viewer that is already N seconds behind absorbs upstream pauses shorter than N (it plays from its backlog); a longer pause raises the delay to about the pause length. The delay therefore tends toward the **longest** upstream pause since the session started, and resets when the session is re-created (reconnect, device reboot, reopening the view).
+
+## Device connections (on the ACS server)
+
+Each monitor also watches the TCP connections **other processes on this host** hold to the device (typically AcsService: the production streams, not a test stream). It reports when long-lived connections close and when several open (a reconnect: fresh sessions start at live), and lists each connection with its open time. When axperf runs **elevated**, Windows TCP extended statistics add per-connection rate, unread data queued for the application, zero receive windows, retransmission timeouts and RTT, and events for receive gaps followed by bursts and for a receiver (AcsService) that stops reading. Without elevation the card says so and reconnect tracking still works. The system TCP table is read once per second and only this device's connections are sampled at 10 Hz, so hundreds of cameras on the same server do not slow it down or dilute the signal.
+
+The device's own stream list (`streamstatus.cgi`) is polled every 15 s and changes are logged, so new viewers/recorders joining or leaving are on the same timeline.
 
 ## Warning and optional recovery
 
