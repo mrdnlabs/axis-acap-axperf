@@ -1,5 +1,7 @@
 # axperf — Code, Security, and Convention Audit
 
+> Historical audit. See [the verified 2026-11-16 review](review-2026-11-16.md) for current findings and reproductions. In particular, the current abort path guards against negative PIDs, and .NET 8 normally drains redirected output in `WaitForExitAsync`; the critical claims below about those paths are not established for the current code.
+
 **Date:** 2026-05-01 · **Scope:** entire project (camera-side ACAP at `src/acap/` + server-side .NET app at `src/server-net/`).
 **Method:** two parallel audit passes (one per side) checking against (a) the project's own `_ACAP/standards/{development,security-audit}.md`, (b) the Axis github SDK examples as implicit convention, and (c) general C / .NET / web-security practice. Findings cite `file:line`.
 

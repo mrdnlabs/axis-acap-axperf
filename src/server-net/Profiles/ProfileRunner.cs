@@ -1,160 +1,121 @@
-using System.Runtime.Versioning;
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Axperf.Server.Acap;
 using Axperf.Server.Devices;
 using Axperf.Server.History;
 using Axperf.Server.Iperf;
+using Axperf.Server.Storage;
 using Axperf.Server.Vapix;
-
 namespace Axperf.Server.Profiles;
 
-/// <summary>
-/// Orchestrates a profile run end-to-end:
-///   for each leg:
-///     1. POST /api/run on the camera (start iperf3 -s --one-off)
-///     2. Poll /api/status until state==running (max 10 s)
-///     3. Spawn iperf3.exe with the client-side args for the leg
-///     4. Wait for the camera state to reach a terminal state
-///     5. GET /api/result; capture into LegRecord
-///   build LegSummary for each leg, write to history.
-///
-/// Cancellation: caller's CT cancels everything cleanly (kills iperf3.exe,
-/// fires /api/abort on the camera).
-/// </summary>
-[SupportedOSPlatform("windows")]
-public sealed class ProfileRunner
+public sealed class ProfileRunner(DeviceRegistry registry, RunHistoryStore history)
 {
-    private readonly DeviceRegistry _registry;
-    private readonly RunHistoryStore _history;
-    public ProfileRunner(DeviceRegistry registry, RunHistoryStore history)
+    public async Task<RunRecord> RunAsync(DeviceRecord device, TestProfile profile, int iperfPort = 5201,
+        IProgress<string>? progress = null, CancellationToken ct = default)
     {
-        _registry = registry;
-        _history = history;
-    }
-
-    public async Task<RunRecord> RunAsync(
-        DeviceRecord device,
-        TestProfile profile,
-        int iperfPort = 5201,
-        IProgress<string>? progress = null,
-        CancellationToken ct = default)
-    {
-        progress?.Report($"Starting profile '{profile.Name}' against {device.FriendlyName} ({device.Ip})");
-
         var record = new RunRecord
         {
             GeneratedAt = DateTime.UtcNow.ToString("O"),
-            Camera      = device.Ip,
-            IperfPort   = iperfPort,
-            ProfileId   = profile.Id,
-            ProfileName = profile.Name,
+            Camera = device.Ip,
+            IperfPort = iperfPort,
+            ProfileId = profile.Id,
+            ProfileName = profile.Name
         };
-
-        using var vapix = VapixClient.ForDevice(device, _registry);
-
-        // Health probe up front; surface a clear error before any iperf3 spawn.
+        FileStream? ownership = null;
         try
         {
-            using var healthDoc = await vapix.AcapApiGetAsync(AcapInstaller.AppName, "/health", ct);
-            record.DeviceApp = JsonNode.Parse(healthDoc.RootElement.GetRawText());
-        }
-        catch (Exception ex)
-        {
-            record.Errors.Add($"health probe failed: {ex.Message}");
-            return record;
-        }
-
-        foreach (var leg in profile.Legs)
-        {
-            ct.ThrowIfCancellationRequested();
-            progress?.Report($"  leg: {leg.Name} ({leg.Kind}, {leg.DurationS}s)");
-
-            var legRec = new LegRecord { Name = leg.Name };
-            try
+            ownership = SafeStorage.Acquire("run-" + device.Id);
+            using var vapix = VapixClient.ForDevice(device, registry, TimeSpan.FromSeconds(10));
+            using var health = await vapix.AcapApiGetAsync(AcapInstaller.AppName, "/version", ct);
+            record.DeviceApp = JsonNode.Parse(health.RootElement.GetRawText());
+            if (!health.RootElement.TryGetProperty("abort_ownership", out var capability) || capability.GetString() != "run_id")
+                throw new InvalidOperationException("Upgrade the device axperf ACAP to 0.4.0 or later before testing");
+            foreach (var leg in profile.Legs)
             {
-                // 1. start the iperf3 server on the camera
-                using var accept = await vapix.AcapApiPostAsync(
-                    AcapInstaller.AppName, "/run",
-                    new { port = iperfPort, duration_s = leg.DurationS }, ct);
-
-                // 2. wait for state==running
-                if (!await WaitForState(vapix, "running", TimeSpan.FromSeconds(10), ct))
+                ct.ThrowIfCancellationRequested();
+                progress?.Report($"{leg.Name}: {(leg.Reverse ? "camera → Windows" : "Windows → camera")}, {leg.DurationS}s");
+                var entry = new LegRecord { Name = leg.Name }; record.Legs.Add(entry);
+                string? cameraRun = null;
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                deadline.CancelAfter(TimeSpan.FromSeconds(leg.DurationS + 45));
+                try
                 {
-                    legRec.Error = "device never reached state=running within 10s";
-                    record.Legs.Add(legRec);
-                    record.Errors.Add($"[{leg.Name}] {legRec.Error}");
-                    continue;
+                    using var accept = await vapix.AcapApiPostAsync(AcapInstaller.AppName, "/run", new { port = iperfPort, duration_s = leg.DurationS }, deadline.Token);
+                    cameraRun = accept.RootElement.GetProperty("run_id").GetString() ?? throw new InvalidDataException("Missing run id");
+                    await WaitForState(vapix, cameraRun, false, TimeSpan.FromSeconds(10), deadline.Token);
+                    var args = leg.ToIperfArgs(device.Ip, iperfPort);
+                    var client = await Iperf3Runner.RunAsync(AppPaths.Iperf3Exe, args, deadline.Token, TimeSpan.FromSeconds(leg.DurationS + 15));
+                    entry.Client = new ClientLeg
+                    {
+                        Leg = leg.Name,
+                        Argv = args.ToList(),
+                        ExitCode = client.ExitCode,
+                        Raw = client.Stdout,
+                        Stderr = client.Stderr,
+                        Json = client.AsJson() is JsonElement j ? JsonNode.Parse(j.GetRawText()) : null
+                    };
+                    await WaitForState(vapix, cameraRun, true, TimeSpan.FromSeconds(10), deadline.Token);
+                    using var result = await vapix.AcapApiGetAsync(AcapInstaller.AppName, "/result", deadline.Token);
+                    entry.Device = JsonNode.Parse(result.RootElement.GetRawText());
+                    if (result.RootElement.GetProperty("run_id").GetString() != cameraRun) throw new InvalidDataException("Device result belongs to another run");
+                    var summary = LegSummary.FromIperfJson(client.AsJson(), client.ExitCode == 0);
+                    record.Summary[leg.Name] = JsonSerializer.SerializeToNode(summary);
+                    if (client.ExitCode != 0 || !summary.Ok || entry.Client.Json?["error"] is not null)
+                        throw new InvalidDataException($"iperf failed (exit {client.ExitCode}): {entry.Client.Json?["error"]?.ToString() ?? client.Stderr}");
+                    if (result.RootElement.GetProperty("state").GetString() != "done" || result.RootElement.GetProperty("exit_code").GetInt32() != 0 ||
+                       !result.RootElement.TryGetProperty("output_valid", out var valid) || !valid.GetBoolean())
+                        throw new InvalidDataException("Device test failed or returned invalid output");
                 }
-
-                // 3. spawn iperf3.exe client
-                var args = leg.ToIperfArgs(device.Ip, iperfPort);
-                var clientResult = await Iperf3Runner.RunAsync(AppPaths.Iperf3Exe, args, ct);
-                legRec.Client = new ClientLeg
+                catch (OperationCanceledException)
                 {
-                    Leg       = leg.Name,
-                    Argv      = args.ToList(),
-                    ExitCode  = clientResult.ExitCode,
-                    Raw       = clientResult.Stdout,
-                    Json      = clientResult.AsJson() is JsonElement je
-                                ? JsonNode.Parse(je.GetRawText()) : null,
-                };
-
-                // 4. wait for terminal state on the device
-                await WaitForState(vapix, "done|error|aborted|idle",
-                    TimeSpan.FromSeconds(leg.DurationS + 30), ct);
-
-                // 5. pull device-side result
-                using var devResult = await vapix.AcapApiGetAsync(
-                    AcapInstaller.AppName, "/result", ct);
-                legRec.Device = JsonNode.Parse(devResult.RootElement.GetRawText());
-
-                // summary
-                var summary = LegSummary.FromIperfJson(
-                    clientResult.AsJson(), clientResult.ExitCode == 0);
-                record.Summary[leg.Name] = JsonSerializer.SerializeToNode(summary);
+                    entry.Error = ct.IsCancellationRequested ? "aborted by request" : "leg deadline exceeded";
+                    record.Errors.Add($"[{leg.Name}] {entry.Error}");
+                    if (ct.IsCancellationRequested) break;
+                }
+                catch (Exception ex)
+                {
+                    entry.Error = ex.Message; record.Errors.Add($"[{leg.Name}] {ex.Message}");
+                }
+                finally
+                {
+                    if (cameraRun is not null)
+                    {
+                        using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                        try
+                        {
+                            using var aborted = await vapix.AcapApiPostAsync(AcapInstaller.AppName, "/abort", new { run_id = cameraRun }, cleanup.Token);
+                            await WaitForState(vapix, cameraRun, true, TimeSpan.FromSeconds(4), cleanup.Token);
+                        }
+                        catch (Exception ex) { record.Errors.Add($"[{leg.Name}] cleanup: {ex.Message}"); }
+                    }
+                }
+                if (entry.Error is not null) break; // do not compound an unclean or failed leg
             }
-            catch (OperationCanceledException)
-            {
-                // try to abort the device-side run on the way out
-                try { await vapix.AcapApiPostAsync(AcapInstaller.AppName, "/abort", null, CancellationToken.None); }
-                catch { /* best-effort */ }
-                throw;
-            }
-            catch (Exception ex)
-            {
-                legRec.Error = ex.Message;
-                record.Errors.Add($"[{leg.Name}] {ex.Message}");
-            }
-
-            record.Legs.Add(legRec);
         }
-
-        await _history.WriteAsync(device, record, ct);
-        progress?.Report($"Done. {record.Legs.Count} leg(s), {record.Errors.Count} error(s).");
+        catch (OperationCanceledException) { record.Errors.Add("aborted by request"); }
+        catch (Exception ex) { record.Errors.Add(ex.Message); }
+        finally
+        {
+            try { using var persist = new CancellationTokenSource(TimeSpan.FromSeconds(10)); await history.WriteAsync(device, record, persist.Token); }
+            finally { ownership?.Dispose(); }
+        }
+        progress?.Report($"Done: {record.Legs.Count} legs, {record.Errors.Count} errors");
         return record;
     }
-
-    private static async Task<bool> WaitForState(VapixClient vapix, string anyOf,
-                                                  TimeSpan timeout, CancellationToken ct)
+    private static async Task WaitForState(VapixClient vapix, string id, bool terminal, TimeSpan timeout, CancellationToken ct)
     {
-        var deadline = DateTime.UtcNow + timeout;
-        var wanted = anyOf.Split('|', StringSplitOptions.RemoveEmptyEntries);
-        while (DateTime.UtcNow < deadline)
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(timeout);
+        while (true)
         {
-            try
-            {
-                using var doc = await vapix.AcapApiGetAsync(AcapInstaller.AppName, "/status", ct);
-                if (doc.RootElement.TryGetProperty("state", out var stateEl)
-                    && stateEl.GetString() is { } state
-                    && wanted.Any(w => string.Equals(w, state, StringComparison.OrdinalIgnoreCase)))
-                {
-                    return true;
-                }
-            }
-            catch { /* swallow & retry */ }
-            await Task.Delay(500, ct);
+            using var doc = await vapix.AcapApiGetAsync(AcapInstaller.AppName, "/status", deadline.Token);
+            var r = doc.RootElement;
+            if (r.GetProperty("run_id").GetString() != id) throw new InvalidDataException("Device run ownership changed");
+            var state = r.GetProperty("state").GetString();
+            if (terminal && state is "done" or "error" or "aborted") return;
+            if (!terminal && state == "running") return;
+            if (!terminal && state is "error" or "aborted" or "done") throw new InvalidDataException("Device stopped before client connection");
+            await Task.Delay(150, deadline.Token);
         }
-        return false;
     }
 }

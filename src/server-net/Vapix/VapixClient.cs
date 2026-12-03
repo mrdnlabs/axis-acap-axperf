@@ -31,7 +31,7 @@ public sealed class VapixClient : IDisposable
 
     public VapixClient(string scheme, string host, string user, string password,
                        bool trustSelfSignedCert = true,
-                       TimeSpan? timeout = null)
+                       TimeSpan? timeout = null, int? managementPort=null)
     {
         // AXIS OS 12 (at least on Q3538-SLVE) requires Digest, not Basic.
         // NetworkCredential lets HttpClient negotiate whatever the server
@@ -44,6 +44,7 @@ public sealed class VapixClient : IDisposable
         {
             Credentials = new NetworkCredential(user, password),
             PreAuthenticate = false,
+            AllowAutoRedirect = false,
         };
         if (trustSelfSignedCert)
         {
@@ -54,19 +55,29 @@ public sealed class VapixClient : IDisposable
         _http = new HttpClient(handler)
         {
             Timeout = timeout ?? TimeSpan.FromSeconds(60),
+            MaxResponseContentBufferSize = 16 * 1024 * 1024,
         };
         _http.DefaultRequestHeaders.UserAgent.Add(
             new ProductInfoHeaderValue("axperf-server", "0.1"));
 
-        _base = new UriBuilder(scheme, host).Uri;
+        _base = new UriBuilder(scheme, host, managementPort ?? -1).Uri;
     }
 
     public static VapixClient ForDevice(DeviceRecord rec, DeviceRegistry reg,
                                          TimeSpan? timeout = null) =>
         new(rec.Scheme, rec.Ip, rec.Username, reg.GetPassword(rec),
-            rec.TrustSelfSignedCert, timeout);
+            rec.TrustSelfSignedCert, timeout, rec.ManagementPort);
 
     public void Dispose() => _http.Dispose();
+
+    public async Task<JsonDocument> PostJsonAsync(string path,object body,CancellationToken ct=default)
+    {
+        using var content=new StringContent(JsonSerializer.Serialize(body),Encoding.UTF8,"application/json");
+        using var response=await _http.PostAsync(new Uri(_base,path),content,ct);
+        response.EnsureSuccessStatusCode();
+        await using var input=await response.Content.ReadAsStreamAsync(ct);
+        return await JsonDocument.ParseAsync(input,cancellationToken:ct);
+    }
 
     // ---------- device info ----------
 
@@ -181,14 +192,14 @@ public sealed class VapixClient : IDisposable
     /// Caller MUST dispose the returned response.  The HTTP body remains open
     /// for streaming reads.
     /// </summary>
-    public Task<HttpResponseMessage> CapturePcapResponseAsync(
+    public async Task<HttpResponseMessage> CapturePcapResponseAsync(
         int seconds, CancellationToken ct = default)
     {
         var url = new Uri(_base, $"/axis-cgi/debug/debug.tgz?cmd=pcapdump={seconds}");
-        var req = new HttpRequestMessage(HttpMethod.Get, url);
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
         // ResponseHeadersRead so the body stays a forward-only stream we can
         // pipe directly to the client.
-        return _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        return await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
     }
 
     /// <summary>
@@ -271,7 +282,7 @@ public sealed class VapixClient : IDisposable
     {
         var url = new Uri(_base,
             $"/local/{Uri.EscapeDataString(appName)}/api/{apiPath.TrimStart('/')}");
-        HttpContent? content = body is null
+        using HttpContent? content = body is null
             ? null
             : new StringContent(JsonSerializer.Serialize(body),
                                 Encoding.UTF8, "application/json");

@@ -39,39 +39,31 @@ public sealed class TaskSchedulerService
 
     public Schedule Upsert(Schedule s)
     {
-        if (string.IsNullOrWhiteSpace(s.Id))
-            s.Id = $"{s.DeviceId}-{s.ProfileId}-{DateTime.UtcNow.Ticks}";
-
-        var all = Load();
-        all.RemoveAll(x => x.Id == s.Id);
-        all.Add(s);
-        Save(all);
-
-        try
-        {
-            ApplyToWindows(s);
-            s.LastError = null;
+        lock(_gate) {
+            using var lease=Axperf.Server.Storage.SafeStorage.Acquire("schedules",TimeSpan.FromSeconds(5));
+            if(string.IsNullOrWhiteSpace(s.Id)) s.Id=Guid.NewGuid().ToString("N");
+            if(!Axperf.Server.Storage.SafeStorage.IsId(s.Id)) throw new ArgumentException("Invalid schedule id");
+            _=BuildTrigger(s.Expression);
+            var all=Load();
+            ApplyToWindows(s); s.LastError=null;
+            var previous=all.FirstOrDefault(x=>x.Id==s.Id);
+            all.RemoveAll(x=>x.Id==s.Id);all.Add(s);
+            try{Save(all);}catch{if(previous is not null)ApplyToWindows(previous);else RemoveFromWindows(s.Id);throw;}
+            return s;
         }
-        catch (Exception ex)
-        {
-            // Capture full stack so we can see WHERE the NRE actually fires.
-            s.LastError = $"{ex.GetType().Name}: {ex.Message}\n" +
-                          (ex.StackTrace ?? "(no stack)");
-            all.RemoveAll(x => x.Id == s.Id);
-            all.Add(s);
-            Save(all);
-        }
-        return s;
     }
-
     public bool Remove(string id)
     {
-        var all = Load();
-        var removed = all.RemoveAll(x => x.Id == id) > 0;
-        if (!removed) return false;
-        Save(all);
-        try { RemoveFromWindows(id); } catch { /* best-effort */ }
-        return true;
+        lock(_gate) {
+            using var lease=Axperf.Server.Storage.SafeStorage.Acquire("schedules",TimeSpan.FromSeconds(5));
+            if(!Axperf.Server.Storage.SafeStorage.IsId(id)) throw new ArgumentException("Invalid schedule id");
+            var all=Load();
+            if(!all.Any(x=>x.Id==id)) return false;
+            var previous=all.Single(x=>x.Id==id);
+            RemoveFromWindows(id);all.RemoveAll(x=>x.Id==id);
+            try{Save(all);}catch{ApplyToWindows(previous);throw;}
+            return true;
+        }
     }
 
     // ---- persistence ----------------------------------------------------------
@@ -101,10 +93,7 @@ public sealed class TaskSchedulerService
         {
             AppPaths.EnsureCreated();
             var path = AppPaths.SchedulesJson;
-            var tmp  = path + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(list, s_json));
-            if (File.Exists(path)) File.Replace(tmp, path, path + ".bak");
-            else File.Move(tmp, path);
+            Axperf.Server.Storage.SafeStorage.AtomicWrite(path,JsonSerializer.Serialize(list,s_json));
         }
     }
 
@@ -143,7 +132,7 @@ public sealed class TaskSchedulerService
         td.Triggers.Add(trigger);
 
         var action = new ExecAction(
-            path: $"\"{exePath}\"",
+            path: exePath,
             arguments: $"--run-saved {s.Id}",
             workingDirectory: Path.GetDirectoryName(exePath));
         td.Actions.Add(action);
@@ -170,6 +159,7 @@ public sealed class TaskSchedulerService
     /// </summary>
     private static (Trigger trigger, TimeSpan? repeatEvery) BuildTrigger(string expr)
     {
+        if(string.IsNullOrWhiteSpace(expr) || expr.Length>64)throw new ArgumentException("A schedule expression of at most 64 characters is required");
         var e = expr.Trim();
         var lower = e.ToLowerInvariant();
 
@@ -189,13 +179,13 @@ public sealed class TaskSchedulerService
         {
             var rest = lower.Substring(6).Trim();
             if (rest.EndsWith("m") &&
-                int.TryParse(rest[..^1], out var minutes) && minutes > 0)
+                int.TryParse(rest[..^1], out var minutes) && minutes > 0 && minutes <= 1440)
             {
                 return (new TimeTrigger { StartBoundary = DateTime.Now.AddSeconds(15) },
                         TimeSpan.FromMinutes(minutes));
             }
             if (rest.EndsWith("h") &&
-                int.TryParse(rest[..^1], out var hours) && hours > 0)
+                int.TryParse(rest[..^1], out var hours) && hours > 0 && hours <= 24)
             {
                 return (new TimeTrigger { StartBoundary = NextRoundHour() },
                         TimeSpan.FromHours(hours));

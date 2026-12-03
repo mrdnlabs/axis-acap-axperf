@@ -1,4 +1,6 @@
-# Recommended Architecture
+# Original Architecture Plan
+
+> Historical design. The current implementation uses an on-demand iperf executable, a loopback-only JSON API, and a .NET 10 companion with an independent RTSP timestamp probe. See [README](../README.md) and [the monitoring guide](monitoring-guide.md).
 
 ## TL;DR
 

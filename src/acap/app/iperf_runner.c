@@ -1,12 +1,8 @@
-/*
- * axperf — iperf_runner implementation.
- */
-
-#define _GNU_SOURCE  /* pipe2(), O_CLOEXEC */
-
+/* One owner thread controls child lifetime, signaling, reaping and output. */
+#define _GNU_SOURCE
 #include "iperf_runner.h"
-
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -15,340 +11,217 @@
 #include <string.h>
 #include <sys/select.h>
 #include <sys/wait.h>
-#include <syslog.h>
 #include <time.h>
 #include <unistd.h>
 
-/* ---------- module state (single-instance) ---------------------------- */
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_start_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_iperf3[640];
+static ipr_result_t g_result;
+static pthread_t g_worker;
+static int g_joinable, g_cancel, g_shutdown;
+static unsigned long g_sequence;
 
-static pthread_mutex_t g_mu       = PTHREAD_MUTEX_INITIALIZER;
-static char            g_iperf3[512];
-static ipr_result_t    g_result;            /* current/last */
-static pid_t           g_child_pid = -1;    /* >0 while running */
-static pthread_t       g_worker;
-static int             g_worker_joinable = 0;
-
-/* When ipr_abort() runs while we hold g_mu and need to signal the child, we
- * cache the pid here and signal AFTER releasing the mutex, so the worker
- * thread can transition state without deadlocking. */
-
-/* ---------- helpers --------------------------------------------------- */
-
-static void
-gen_run_id(char *out, size_t sz)
+static double monotonic_s(void)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    /* run-<sec>-<nsec_msb> */
-    snprintf(out, sz, "run-%ld-%06ld",
-             (long)ts.tv_sec, (long)(ts.tv_nsec / 1000));
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-static const char *
-state_name(ipr_state_t s)
+typedef struct { ipr_config_t cfg; } worker_args_t;
+/* Observe the child's own listen socket without connecting (a probe connection
+ * would consume iperf's --one-off session). Both IPv4 and IPv6 are supported. */
+static int listener_ready(pid_t pid, int port)
 {
-    switch (s) {
-    case IPR_STATE_IDLE:    return "idle";
-    case IPR_STATE_ARMING:  return "arming";
-    case IPR_STATE_RUNNING: return "running";
-    case IPR_STATE_DONE:    return "done";
-    case IPR_STATE_ERROR:   return "error";
-    case IPR_STATE_ABORTED: return "aborted";
+    char directory[64]; snprintf(directory, sizeof(directory), "/proc/%ld/fd", (long)pid);
+    DIR *dir = opendir(directory); if (!dir) return 0;
+    unsigned long long sockets[32]; size_t count = 0; struct dirent *entry;
+    while ((entry = readdir(dir)) && count < 32) {
+        char path[384], target[96];
+        int length = snprintf(path, sizeof(path), "%s/%s", directory, entry->d_name);
+        if (length < 0 || (size_t)length >= sizeof(path)) continue;
+        ssize_t n = readlink(path, target, sizeof(target) - 1); if (n <= 0) continue; target[n] = '\0';
+        unsigned long long inode;
+        if (sscanf(target, "socket:[%llu]", &inode) == 1) sockets[count++] = inode;
     }
-    return "unknown";
-}
-
-static void
-result_reset_locked(void)
-{
-    free(g_result.json);
-    memset(&g_result, 0, sizeof(g_result));
-    g_result.exit_code = -1;
-}
-
-/* ---------- worker thread -------------------------------------------- */
-
-typedef struct {
-    ipr_config_t cfg;
-    char         run_id[64];
-} worker_args_t;
-
-static void *
-worker_main(void *vp)
-{
-    worker_args_t *args = vp;
-    int            pipefd[2];
-    pid_t          pid;
-
-    if (pipe2(pipefd, O_CLOEXEC) != 0) {
-        pthread_mutex_lock(&g_mu);
-        g_result.state = IPR_STATE_ERROR;
-        snprintf(g_result.error, sizeof(g_result.error),
-                 "pipe2: %s", strerror(errno));
-        g_result.ended_at = time(NULL);
-        pthread_mutex_unlock(&g_mu);
-        free(args);
-        return NULL;
+    closedir(dir);
+    const char *tables[] = {"/proc/net/tcp", "/proc/net/tcp6"};
+    for (size_t table = 0; table < 2; table++) {
+        FILE *file = fopen(tables[table], "r"); if (!file) continue;
+        char line[512];
+        while (fgets(line, sizeof(line), file)) {
+            char local[80], remote[80]; unsigned state, local_port; unsigned long long inode;
+            if (sscanf(line, "%*u: %79s %79s %x %*s %*s %*s %*u %*u %llu", local, remote, &state, &inode) != 4 || state != 10) continue;
+            char *colon = strrchr(local, ':');
+            if (!colon || sscanf(colon + 1, "%x", &local_port) != 1 || local_port != (unsigned)port) continue;
+            for (size_t i = 0; i < count; i++) if (sockets[i] == inode) { fclose(file); return 1; }
+        }
+        fclose(file);
     }
-
-    /* Build argv: iperf3 -s -p <port> -J --one-off  (no bind = listens on *) */
-    char port_buf[16];
-    snprintf(port_buf, sizeof(port_buf), "%d", args->cfg.port);
-    char *argv[] = {
-        g_iperf3,
-        (char *)"-s",
-        (char *)"-p", port_buf,
-        (char *)"-J",
-        (char *)"--one-off",
-        NULL
-    };
-
+    return 0;
+}
+static void *worker_main(void *arg)
+{
+    worker_args_t *args = arg;
+    int out[2] = {-1, -1}, err[2] = {-1, -1};
+    pid_t pid = -1;
+    char *buf = NULL;
+    size_t len = 0, capacity = 0, err_len = 0;
+    char stderr_buf[2048] = {0}, error[256] = {0};
+    int truncated = 0, status = 0, reaped = 0, aborted = 0;
+    double started = monotonic_s(), terminated = 0, child_ended = 0;
+    char port[16], duration[16];
+    snprintf(port, sizeof(port), "%d", args->cfg.port);
+    snprintf(duration, sizeof(duration), "%d", args->cfg.duration_s);
+    char *argv[] = {g_iperf3, "-s", "-p", port, "-J", "--one-off",
+                    "--idle-timeout", "15", "--server-max-duration", duration,
+                    "-i", "5", NULL};
+    if (pipe2(out, O_CLOEXEC) || pipe2(err, O_CLOEXEC)) {
+        snprintf(error, sizeof(error), "pipe: %s", strerror(errno));
+        goto finish;
+    }
     pid = fork();
     if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        pthread_mutex_lock(&g_mu);
-        g_result.state = IPR_STATE_ERROR;
-        snprintf(g_result.error, sizeof(g_result.error),
-                 "fork: %s", strerror(errno));
-        g_result.ended_at = time(NULL);
-        pthread_mutex_unlock(&g_mu);
-        free(args);
-        return NULL;
+        snprintf(error, sizeof(error), "fork: %s", strerror(errno));
+        goto finish;
     }
-
     if (pid == 0) {
-        /* child */
-        dup2(pipefd[1], STDOUT_FILENO);
-        dup2(pipefd[1], STDERR_FILENO);
-        close(pipefd[0]);
-        close(pipefd[1]);
+        (void)dup2(out[1], STDOUT_FILENO);
+        (void)dup2(err[1], STDERR_FILENO);
+        close(out[0]); close(out[1]); close(err[0]); close(err[1]);
         execv(g_iperf3, argv);
-        /* exec failed */
-        fprintf(stderr,
-                "{\"error\":\"exec_failed\",\"path\":\"%s\",\"errno\":%d}",
-                g_iperf3, errno);
         _exit(127);
     }
-
-    /* parent */
-    close(pipefd[1]);
-
-    pthread_mutex_lock(&g_mu);
-    g_child_pid    = pid;
-    g_result.state = IPR_STATE_RUNNING;
-    pthread_mutex_unlock(&g_mu);
-
-    syslog(LOG_INFO, "iperf3 started: pid=%d port=%d run_id=%s",
-           (int)pid, args->cfg.port, args->run_id);
-
-    /* read all output into a heap buffer */
-    char  *buf = malloc(IPERF_RESULT_BUF_SIZE);
-    size_t off = 0;
-    if (buf) {
-        for (;;) {
-            ssize_t n = read(pipefd[0], buf + off,
-                             IPERF_RESULT_BUF_SIZE - 1 - off);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                break;
+    close(out[1]); out[1] = -1; close(err[1]); err[1] = -1;
+    (void)fcntl(out[0], F_SETFL, O_NONBLOCK);
+    (void)fcntl(err[0], F_SETFL, O_NONBLOCK);
+    int listening = 0;
+    while (!reaped || out[0] >= 0 || err[0] >= 0) {
+        double now = monotonic_s();
+        if (!reaped && !listening && listener_ready(pid, args->cfg.port)) {
+            listening = 1;
+            pthread_mutex_lock(&g_mu); g_result.state = IPR_STATE_RUNNING; pthread_mutex_unlock(&g_mu);
+        }
+        pthread_mutex_lock(&g_mu);
+        int cancel = g_cancel;
+        pthread_mutex_unlock(&g_mu);
+        if (!reaped && terminated <= 0 && (cancel || now - started > args->cfg.duration_s + 25)) {
+            aborted = cancel;
+            snprintf(error, sizeof(error), "%s", cancel ? "aborted by request" : "test deadline exceeded");
+            (void)kill(pid, SIGTERM); /* this thread has not reaped this PID */
+            terminated = now;
+        }
+        if (!reaped && terminated > 0 && now - terminated > 1) (void)kill(pid, SIGKILL);
+        fd_set fds; FD_ZERO(&fds); int maxfd = -1;
+        if (out[0] >= 0) { FD_SET(out[0], &fds); maxfd = out[0]; }
+        if (err[0] >= 0) { FD_SET(err[0], &fds); if (err[0] > maxfd) maxfd = err[0]; }
+        struct timeval tv = {0, 100000};
+        int ready = select(maxfd + 1, &fds, NULL, NULL, &tv);
+        for (int stream = 0; stream < 2; stream++) {
+            int *fd = stream ? &err[0] : &out[0];
+            if (*fd < 0 || ready <= 0 || !FD_ISSET(*fd, &fds)) continue;
+            char chunk[16384]; ssize_t n = read(*fd, chunk, sizeof(chunk));
+            if (n == 0) { close(*fd); *fd = -1; continue; }
+            if (n < 0) { if (errno != EAGAIN && errno != EINTR) { close(*fd); *fd = -1; } continue; }
+            if (stream) {
+                size_t take = (size_t)n;
+                if (take > sizeof(stderr_buf) - 1 - err_len) take = sizeof(stderr_buf) - 1 - err_len;
+                memcpy(stderr_buf + err_len, chunk, take); err_len += take;
+            } else if (!truncated) {
+                if (len + (size_t)n >= IPERF_RESULT_BUF_SIZE) { truncated = 1; continue; }
+                if (len + (size_t)n + 1 > capacity) {
+                    size_t next = capacity ? capacity * 2 : 65536;
+                    if (next < len + (size_t)n + 1) next = len + (size_t)n + 1;
+                    if (next > IPERF_RESULT_BUF_SIZE) next = IPERF_RESULT_BUF_SIZE;
+                    char *grown = realloc(buf, next);
+                    if (!grown) { truncated = 1; snprintf(error, sizeof(error), "result allocation failed"); continue; }
+                    buf = grown; capacity = next;
+                }
+                memcpy(buf + len, chunk, (size_t)n); len += (size_t)n; buf[len] = '\0';
             }
-            if (n == 0) break; /* EOF */
-            off += (size_t)n;
-            if (off >= IPERF_RESULT_BUF_SIZE - 1) break;
         }
-        buf[off] = '\0';
+        if (!reaped) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) { reaped = 1; child_ended = now; }
+            else if (w < 0 && errno != EINTR) { reaped = 1; child_ended = now; snprintf(error, sizeof(error), "waitpid failed"); }
+        }
+        if (reaped && now - child_ended > 1) break;
     }
-    close(pipefd[0]);
-
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) { /* retry */ }
-
-    /* commit result */
+finish:
+    for (int i = 0; i < 2; i++) { if (out[i] >= 0) close(out[i]); if (err[i] >= 0) close(err[i]); }
+    if (truncated) { free(buf); buf = NULL; len = 0; snprintf(error, sizeof(error), "result exceeded output limit; output drained"); }
     pthread_mutex_lock(&g_mu);
-    g_child_pid       = -1;
     g_result.ended_at = time(NULL);
-    g_result.json     = buf;     /* hand off ownership */
-    g_result.json_len = off;
-
-    if (WIFEXITED(status)) {
-        g_result.exit_code = WEXITSTATUS(status);
-        g_result.signal    = 0;
-    } else if (WIFSIGNALED(status)) {
-        g_result.exit_code = -1;
-        g_result.signal    = WTERMSIG(status);
-    }
-
-    if (g_result.state == IPR_STATE_ABORTED) {
-        /* aborted state was set by ipr_abort(); leave it */
-    } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        g_result.state = IPR_STATE_DONE;
-    } else {
-        g_result.state = IPR_STATE_ERROR;
-        if (!g_result.error[0]) {
-            snprintf(g_result.error, sizeof(g_result.error),
-                     "iperf3 exit=%d signal=%d",
-                     g_result.exit_code, g_result.signal);
-        }
-    }
+    g_result.exit_code = reaped && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    g_result.signal = reaped && WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+    g_result.json = buf; g_result.json_len = len;
+    snprintf(g_result.stderr_text, sizeof(g_result.stderr_text), "%s", stderr_buf);
+    if (!error[0] && g_result.exit_code != 0) snprintf(error, sizeof(error), "iperf exit=%d signal=%d", g_result.exit_code, g_result.signal);
+    snprintf(g_result.error, sizeof(g_result.error), "%s", error);
+    g_result.state = aborted ? IPR_STATE_ABORTED : error[0] ? IPR_STATE_ERROR : IPR_STATE_DONE;
     pthread_mutex_unlock(&g_mu);
-
-    syslog(LOG_INFO,
-           "iperf3 ended: run_id=%s exit=%d signal=%d state=%s bytes=%zu",
-           args->run_id, g_result.exit_code, g_result.signal,
-           state_name(g_result.state), off);
-
     free(args);
     return NULL;
 }
-
-/* ---------- public API ----------------------------------------------- */
-
-int
-ipr_init(const char *iperf3_path)
+int ipr_init(const char *path)
 {
-    if (!iperf3_path) return -1;
-    snprintf(g_iperf3, sizeof(g_iperf3), "%s", iperf3_path);
-    if (access(g_iperf3, X_OK) != 0) {
-        syslog(LOG_ERR, "iperf3 not executable at %s: %s",
-               g_iperf3, strerror(errno));
-        return -1;
-    }
-    pthread_mutex_lock(&g_mu);
-    result_reset_locked();
-    g_result.state = IPR_STATE_IDLE;
-    pthread_mutex_unlock(&g_mu);
+    if (!path || strlen(path) >= sizeof(g_iperf3) || access(path, X_OK)) return -1;
+    snprintf(g_iperf3, sizeof(g_iperf3), "%s", path);
     return 0;
 }
-
-void
-ipr_shutdown(void)
+int ipr_start(const ipr_config_t *cfg, char *id, size_t size)
 {
-    ipr_abort();
-    if (g_worker_joinable) {
-        pthread_join(g_worker, NULL);
-        g_worker_joinable = 0;
-    }
+    if (!cfg || cfg->port < 1024 || cfg->port > 65535 || cfg->duration_s < 1 || cfg->duration_s > 600 || !g_iperf3[0]) return -1;
+    pthread_mutex_lock(&g_start_mu);
     pthread_mutex_lock(&g_mu);
-    free(g_result.json);
-    memset(&g_result, 0, sizeof(g_result));
-    pthread_mutex_unlock(&g_mu);
-}
-
-void
-ipr_snapshot(ipr_result_t *out)
-{
-    pthread_mutex_lock(&g_mu);
-    *out = g_result;
-    if (g_result.json && g_result.json_len) {
-        out->json = malloc(g_result.json_len + 1);
-        if (out->json) {
-            memcpy(out->json, g_result.json, g_result.json_len);
-            out->json[g_result.json_len] = '\0';
-        } else {
-            out->json_len = 0;
-        }
-    } else {
-        out->json     = NULL;
-        out->json_len = 0;
+    if (g_shutdown || g_result.state == IPR_STATE_ARMING || g_result.state == IPR_STATE_RUNNING) {
+        pthread_mutex_unlock(&g_mu); pthread_mutex_unlock(&g_start_mu); return -2;
     }
+    g_result.state = IPR_STATE_ARMING; g_cancel = 0;
     pthread_mutex_unlock(&g_mu);
-}
-
-void
-ipr_result_free(ipr_result_t *r)
-{
-    if (!r) return;
-    free(r->json);
-    r->json     = NULL;
-    r->json_len = 0;
-}
-
-int
-ipr_start(const ipr_config_t *cfg, char *run_id_out, size_t run_id_sz)
-{
-    if (!cfg || cfg->port < 1024 || cfg->port > 65535) return -1;
-
-    /* Reap a previous worker thread if present.  We can't hold g_mu while
-     * joining, so fetch joinability under the lock, release, then join. */
-    int can_join;
-    pthread_mutex_lock(&g_mu);
-    if (g_result.state == IPR_STATE_ARMING ||
-        g_result.state == IPR_STATE_RUNNING) {
-        pthread_mutex_unlock(&g_mu);
-        return -2; /* busy */
-    }
-    can_join = g_worker_joinable;
-    pthread_mutex_unlock(&g_mu);
-
-    if (can_join) {
-        pthread_join(g_worker, NULL);
-        pthread_mutex_lock(&g_mu);
-        g_worker_joinable = 0;
-        pthread_mutex_unlock(&g_mu);
-    }
-
+    if (g_joinable) { pthread_join(g_worker, NULL); g_joinable = 0; }
     worker_args_t *args = calloc(1, sizeof(*args));
-    if (!args) return -3;
+    pthread_mutex_lock(&g_mu);
+    if (!args) { g_result.state = IPR_STATE_ERROR; pthread_mutex_unlock(&g_mu); pthread_mutex_unlock(&g_start_mu); return -3; }
     args->cfg = *cfg;
-    gen_run_id(args->run_id, sizeof(args->run_id));
-
-    pthread_mutex_lock(&g_mu);
-    result_reset_locked();
-    g_result.state      = IPR_STATE_ARMING;
-    g_result.started_at = time(NULL);
-    g_result.port       = cfg->port;
-    snprintf(g_result.run_id, sizeof(g_result.run_id), "%s", args->run_id);
-
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    int rc = pthread_create(&g_worker, &attr, worker_main, args);
-    pthread_attr_destroy(&attr);
-    if (rc != 0) {
-        free(args);
-        g_result.state = IPR_STATE_ERROR;
-        snprintf(g_result.error, sizeof(g_result.error),
-                 "pthread_create: %s", strerror(rc));
-        pthread_mutex_unlock(&g_mu);
-        return -4;
-    }
-    g_worker_joinable = 1;
-
-    if (run_id_out && run_id_sz) {
-        snprintf(run_id_out, run_id_sz, "%s", args->run_id);
-    }
-    pthread_mutex_unlock(&g_mu);
-
-    return 0;
+    free(g_result.json); memset(&g_result, 0, sizeof(g_result));
+    g_result.state = IPR_STATE_ARMING; g_result.exit_code = -1;
+    g_result.port = cfg->port; g_result.started_at = time(NULL);
+    snprintf(g_result.run_id, sizeof(g_result.run_id), "run-%ld-%lu", (long)g_result.started_at, ++g_sequence);
+    int rc = pthread_create(&g_worker, NULL, worker_main, args);
+    if (rc) { free(args); g_result.state = IPR_STATE_ERROR; snprintf(g_result.error, sizeof(g_result.error), "pthread_create: %s", strerror(rc)); }
+    else { g_joinable = 1; if (id && size) snprintf(id, size, "%s", g_result.run_id); }
+    pthread_mutex_unlock(&g_mu); pthread_mutex_unlock(&g_start_mu);
+    return rc ? -4 : 0;
 }
-
-int
-ipr_abort(void)
+int ipr_abort_run(const char *id)
 {
-    pid_t pid;
     pthread_mutex_lock(&g_mu);
-    pid = g_child_pid;
-    if (pid > 0 && (g_result.state == IPR_STATE_RUNNING ||
-                    g_result.state == IPR_STATE_ARMING)) {
-        g_result.state = IPR_STATE_ABORTED;
-        snprintf(g_result.error, sizeof(g_result.error),
-                 "aborted by request");
-    } else {
-        pthread_mutex_unlock(&g_mu);
-        return 1; /* nothing to do */
-    }
+    int active = g_result.state == IPR_STATE_ARMING || g_result.state == IPR_STATE_RUNNING;
+    int owned = !id || strcmp(id, g_result.run_id) == 0;
+    if (active && owned) g_cancel = 1;
     pthread_mutex_unlock(&g_mu);
-
-    /* Polite SIGTERM, then SIGKILL after grace period.  iperf3 -s --one-off
-     * normally responds to SIGTERM within milliseconds. */
-    kill(pid, SIGTERM);
-    for (int i = 0; i < 20; i++) {
-        if (kill(pid, 0) != 0) break;     /* gone */
-        struct timespec wait = {0, 50 * 1000 * 1000}; /* 50 ms */
-        nanosleep(&wait, NULL);
-    }
-    if (kill(pid, 0) == 0) {
-        kill(pid, SIGKILL);
-    }
-    return 0;
+    return !owned ? -1 : active ? 0 : 1;
+}
+int ipr_abort(void) { return ipr_abort_run(NULL); }
+void ipr_snapshot_metadata(ipr_result_t *out)
+{
+    pthread_mutex_lock(&g_mu); *out = g_result; out->json = NULL; pthread_mutex_unlock(&g_mu);
+}
+void ipr_snapshot(ipr_result_t *out)
+{
+    pthread_mutex_lock(&g_mu); *out = g_result;
+    out->json = g_result.json ? strdup(g_result.json) : NULL;
+    if (!out->json) out->json_len = 0;
+    pthread_mutex_unlock(&g_mu);
+}
+void ipr_result_free(ipr_result_t *r) { if (r) { free(r->json); r->json = NULL; r->json_len = 0; } }
+void ipr_shutdown(void)
+{
+    pthread_mutex_lock(&g_start_mu);
+    pthread_mutex_lock(&g_mu); g_shutdown = 1; g_cancel = 1; pthread_mutex_unlock(&g_mu);
+    if (g_joinable) { pthread_join(g_worker, NULL); g_joinable = 0; }
+    pthread_mutex_lock(&g_mu); free(g_result.json); g_result.json = NULL; g_result.json_len = 0; pthread_mutex_unlock(&g_mu);
+    pthread_mutex_unlock(&g_start_mu);
 }

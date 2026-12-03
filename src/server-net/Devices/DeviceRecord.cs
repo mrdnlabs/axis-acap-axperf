@@ -8,6 +8,7 @@ namespace Axperf.Server.Devices;
 /// </summary>
 public sealed class DeviceRecord
 {
+    public DeviceRecord Snapshot() => (DeviceRecord)MemberwiseClone();
     /// <summary>Stable opaque id (used for paths under history\, schedules, etc).</summary>
     public string Id { get; set; } = "";
 
@@ -18,6 +19,7 @@ public sealed class DeviceRecord
 
     /// <summary>"http" or "https".  Q3538 on AXIS OS 12.9 is HTTPS-only.</summary>
     public string Scheme { get; set; } = "https";
+    public int? ManagementPort {get;set;}
 
     /// <summary>Trust the device's TLS cert even if self-signed.</summary>
     public bool TrustSelfSignedCert { get; set; } = true;

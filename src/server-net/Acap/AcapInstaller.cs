@@ -40,7 +40,7 @@ public static class AcapInstaller
     }
 
     /// <summary>Bundled axperf version we'd ship to the device if installing.</summary>
-    public static string BundledVersion => "0.3.1";
+    public static string BundledVersion => "0.4.0";
 
     public static async Task<Result> EnsureInstalledAsync(
         VapixClient client,
@@ -69,7 +69,9 @@ public static class AcapInstaller
 
         if (existing is not null && CompareVersions(existing.Version, BundledVersion) >= 0)
         {
-            progress?.Report($"axperf {existing.Version} already running — no install needed");
+            await client.StartAppAsync(AppName, ct);
+            await WaitForReadyAsync(client,ct);
+            progress?.Report($"axperf {existing.Version} is responding — no install needed");
             return new Result(
                 InstallAction.AlreadyAtVersion,
                 deviceArch,
@@ -110,7 +112,7 @@ public static class AcapInstaller
 
             registered = await WaitForAppRegisteredAsync(
                 client, AppName,
-                timeout:   TimeSpan.FromSeconds(60),
+                timeout:   TimeSpan.FromSeconds(60), expectedVersion: BundledVersion,
                 progress:  progress, ct);
         }
 
@@ -122,8 +124,7 @@ public static class AcapInstaller
             var hint = SummarizeUploadFailure(slog);
             var msg = $"axperf still not in applications/list.cgi after 2 upload attempts — install did not complete{(hint is null ? "" : " (" + hint + ")")}";
             progress?.Report("ERR: " + msg);
-            return new Result(InstallAction.Installed, deviceArch,
-                existing?.Version, NewVersion: null, msg);
+            throw new VapixException(msg);
         }
         progress?.Report($"axperf registered (Status={registered.Status})");
 
@@ -147,9 +148,11 @@ public static class AcapInstaller
                 if (doc.RootElement.TryGetProperty("version", out var v))
                 {
                     newVersion = v.GetString();
-                    break;
+                    if (newVersion is not null && CompareVersions(newVersion, BundledVersion) >= 0) break;
+                    newVersion = null;
                 }
             }
+            catch (OperationCanceledException) { throw; }
             catch (Exception ex) when (attempts == 1 || attempts % 5 == 0)
             {
                 progress?.Report($"  (still waiting; last response: {Truncate(ex.Message, 80)})");
@@ -163,7 +166,7 @@ public static class AcapInstaller
         {
             var msg = $"axperf installed but /api/version did not respond after 30 s (status on device was {registered.Status})";
             progress?.Report("ERR: " + msg);
-            return new Result(action, deviceArch, existing?.Version, null, msg);
+            throw new VapixException(msg);
         }
 
         progress?.Report(action == InstallAction.Installed
@@ -180,7 +183,7 @@ public static class AcapInstaller
     /// </summary>
     private static async Task<InstalledAcap?> WaitForAppRegisteredAsync(
         VapixClient client, string appName,
-        TimeSpan timeout,
+        TimeSpan timeout, string expectedVersion,
         IProgress<string>? progress,
         CancellationToken ct)
     {
@@ -194,8 +197,9 @@ public static class AcapInstaller
                 var apps = await client.ListApplicationsAsync(ct);
                 var match = apps.FirstOrDefault(a =>
                     string.Equals(a.Name, appName, StringComparison.OrdinalIgnoreCase));
-                if (match is not null) return match;
+                if (match is not null && CompareVersions(match.Version, expectedVersion) >= 0) return match;
             }
+            catch (OperationCanceledException) { throw; }
             catch (Exception ex) when (attempts == 1 || attempts % 5 == 0)
             {
                 progress?.Report($"  (poll {attempts} failed: {Truncate(ex.Message, 80)})");
@@ -210,6 +214,22 @@ public static class AcapInstaller
 
     private static string Truncate(string s, int max)
         => s.Length <= max ? s : s.Substring(0, max - 1) + "…";
+
+    private static async Task WaitForReadyAsync(VapixClient client,CancellationToken ct)
+    {
+        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        while(true){
+            try{
+                using var doc=await client.AcapApiGetAsync(AppName,"/version",deadline.Token);
+                var r=doc.RootElement;
+                if(r.TryGetProperty("abort_ownership",out var owned) && owned.GetString()=="run_id" &&
+                   r.TryGetProperty("version",out var version) && CompareVersions(version.GetString() ?? "0",BundledVersion)>=0 &&
+                   r.TryGetProperty("iperf3_executable",out var executable) && executable.ValueKind==JsonValueKind.True)return;
+            }catch(HttpRequestException){}
+            await Task.Delay(500,deadline.Token);
+        }
+    }
 
     /// <summary>
     /// Pull a one-line summary out of the camera's syslog if it contains

@@ -9,6 +9,8 @@ src/server/cygwin1.dll
 src/server/iperf3*.zip
 src/server-net/bin/
 src/server-net/obj/
+tests/bin/
+tests/obj/
 # Embedded resources are copied at build time; keep tracked sources only.
 src/server-net/Resources/iperf3-win/iperf3.exe
 src/server-net/Resources/iperf3-win/cygwin1.dll

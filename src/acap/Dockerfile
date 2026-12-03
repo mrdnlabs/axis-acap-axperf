@@ -3,7 +3,7 @@ ARG REPO=axisecp
 ARG SDK=acap-native-sdk
 ARG UBUNTU_VERSION=24.04
 ARG VERSION=12.9.0
-ARG IPERF_REF=3.18
+ARG IPERF_REF=3.22
 
 FROM ${REPO}/${SDK}:${VERSION}-${ARCH}-ubuntu${UBUNTU_VERSION}
 
@@ -15,7 +15,8 @@ ARG BUILD_DIR=/opt/build
 # CivetWeb (static lib)
 #-------------------------------------------------------------------------------
 WORKDIR ${BUILD_DIR}
-RUN git clone --depth 1 --branch v1.16 https://github.com/civetweb/civetweb.git
+RUN git clone --depth 1 --branch v1.16 https://github.com/civetweb/civetweb.git && \
+    test "$(git -C civetweb rev-parse HEAD)" = "d7ba35bbb649209c66e582d5a0244ba988a15159"
 
 WORKDIR ${BUILD_DIR}/civetweb
 RUN . /opt/axis/acapsdk/environment-setup* && make lib
@@ -29,7 +30,8 @@ RUN . /opt/axis/acapsdk/environment-setup* && make lib
 # enters cross-compile mode.
 #-------------------------------------------------------------------------------
 WORKDIR ${BUILD_DIR}
-RUN git clone --depth 1 --branch ${IPERF_REF} https://github.com/esnet/iperf.git
+RUN git clone --depth 1 --branch ${IPERF_REF} https://github.com/esnet/iperf.git && \
+    test "$(git -C iperf rev-parse HEAD)" = "926bd905501b792bd082d2200d1d1a84aa543e3a"
 
 WORKDIR ${BUILD_DIR}/iperf
 RUN . /opt/axis/acapsdk/environment-setup* && \
@@ -52,7 +54,6 @@ WORKDIR /opt/app
 # LICENSE, html/, and lib/.  Bare top-level files and bin/ are silently
 # dropped.  We piggy-back iperf3 into lib/ so it survives packaging.
 RUN mkdir -p lib && \
-    cp ${BUILD_DIR}/civetweb/libcivetweb.a lib/ && \
     cp /opt/iperf-out/bin/iperf3 lib/iperf3 && \
     chmod 755 lib/iperf3
 
@@ -60,6 +61,8 @@ RUN mkdir -p lib && \
 # Build the ACAP itself
 #-------------------------------------------------------------------------------
 COPY ./app /opt/app/
+RUN cat /opt/build/iperf/LICENSE /opt/build/civetweb/LICENSE.md >> /opt/app/LICENSE && \
+    sed -n '1,/\*\//p' /opt/build/iperf/src/cjson.c >> /opt/app/LICENSE
 
 # Fix WSL file permissions (no-op on native Linux)
 RUN find . -type f -exec chmod 644 {} + && \

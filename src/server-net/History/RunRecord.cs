@@ -11,6 +11,9 @@ namespace Axperf.Server.History;
 /// </summary>
 public sealed class RunRecord
 {
+    [JsonPropertyName("run_id")] public string RunId { get; set; } = Guid.NewGuid().ToString("N");
+    [JsonIgnore] public string? JsonPath { get; set; }
+    [JsonIgnore] public string? MdPath { get; set; }
     [JsonPropertyName("schema")]       public string Schema       { get; set; } = "axperf-report/1";
     [JsonPropertyName("generated_at")] public string GeneratedAt  { get; set; } = "";
     [JsonPropertyName("camera")]       public string Camera       { get; set; } = "";
@@ -41,6 +44,7 @@ public sealed class LegRecord
 
 public sealed class ClientLeg
 {
+    [JsonPropertyName("stderr")] public string Stderr { get; set; } = "";
     [JsonPropertyName("leg")]      public string Leg { get; set; } = "";
     [JsonPropertyName("argv")]     public List<string> Argv { get; set; } = new();
     [JsonPropertyName("exit_code")]public int ExitCode { get; set; }

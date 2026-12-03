@@ -1,3 +1,5 @@
+using Axperf.Server.Storage;
+using Axperf.Server.Monitoring;
 using System.Runtime.Versioning;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -35,8 +37,10 @@ public static class WebApp
         var registry      = new DeviceRegistry();
         var history       = new RunHistoryStore();
         var runner        = new ProfileRunner(registry, history);
-        var runs          = new RunTracker();
-        var installs      = new InstallJobTracker();
+        await using var runs = new RunTracker();
+        await using var installs = new InstallJobTracker();
+        await using var captures = new CaptureJobs(registry);
+        await using var monitors = new MonitorManager(registry);
         var schedules     = new TaskSchedulerService();
         var settings      = new SettingsStore();
         var customProfiles = new CustomProfilesStore();
@@ -65,7 +69,7 @@ public static class WebApp
         });
         builder.Logging.SetMinimumLevel(LogLevel.Information);
         builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.Information);
-        builder.WebHost.ConfigureKestrel(o => o.ListenLocalhost(port));
+        builder.WebHost.ConfigureKestrel(o => { o.ListenLocalhost(port); o.Limits.MaxRequestBodySize=1024*1024; });
         builder.Services.ConfigureHttpJsonOptions(o =>
         {
             o.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower;
@@ -83,13 +87,26 @@ public static class WebApp
         // ---- static UI from embedded resources ----------------------------------------
         // wwwroot/ is bundled by Microsoft.NET.Sdk.Web; UseDefaultFiles +
         // UseStaticFiles uses it automatically (no explicit FileProvider).
-        app.UseDefaultFiles();
-        app.UseStaticFiles();
+        app.UseLocalApiGuard(port);
+        EmbeddedWeb.Map(app);
+        app.Lifetime.ApplicationStopping.Register(runs.CancelAll);
+        app.Lifetime.ApplicationStopping.Register(installs.CancelAll);
 
         // ---- JSON API ------------------------------------------------------------------
         app.MapGet("/api/health", () =>
             Results.Json(new { status = "ok", app = "axperf-server",
                                version = ThisAssembly.Version }));
+
+        app.MapGet("/api/monitors",()=>Results.Json(monitors.All()));
+        app.MapPost("/api/monitors",([FromBody] MonitorOptions options)=>Results.Json(monitors.Start(options),statusCode:202));
+        app.MapGet("/api/monitors/{id}",(string id)=>monitors.Get(id) is {} session?Results.Json(session.Snapshot()):Results.NotFound());
+        app.MapDelete("/api/monitors/{id}",(string id)=>{var session=monitors.Get(id);if(session is null)return Results.NotFound();session.Stop();return Results.Accepted();});
+        app.MapPost("/api/monitors/{id}/reconnect",(string id)=>{var session=monitors.Get(id);if(session is null)return Results.NotFound();session.RequestReconnect();return Results.Accepted();});
+        app.MapPatch("/api/monitors/{id}",(string id,[FromBody] RecoveryOptions options)=>{var session=monitors.Get(id);if(session is null)return Results.NotFound();session.SetRecovery(options.Enabled);return Results.Json(session.Snapshot());});
+        app.MapPost("/api/monitors/{id}/frames",(string id,[FromBody] ViewerFrame frame)=>{var session=monitors.Get(id);if(session is null)return Results.NotFound();session.Ingest(frame);return Results.Accepted();});
+        app.MapPost("/api/monitors/{id}/events",(string id,[FromBody] IncidentNote note)=>{var session=monitors.Get(id);if(session is null)return Results.NotFound();session.Mark(note.Message);return Results.Accepted();});
+        app.MapPost("/api/monitors/{id}/export",(string id)=>{var session=monitors.Get(id);return session is null?Results.NotFound():Results.Json(new {download=$"/api/monitors/{id}/export",file=Path.GetFileName(session.Export())});});
+        app.MapGet("/api/monitors/{id}/export",(string id)=>{if(monitors.Get(id) is null)return Results.NotFound();var path=Path.Combine(AppPaths.Roaming,"monitoring",id+".zip");return File.Exists(path)?Results.File(path,"application/zip","axperf-monitor-"+id+".zip"):Results.NotFound();});
 
         app.MapGet("/api/devices", () =>
         {
@@ -110,6 +127,7 @@ public static class WebApp
                 Username            = string.IsNullOrWhiteSpace(body.Username) ? "root" : body.Username,
                 FriendlyName        = body.FriendlyName ?? body.Ip,
                 Scheme              = body.Scheme ?? "https",
+                ManagementPort      = body.ManagementPort,
                 TrustSelfSignedCert = body.TrustSelfSignedCert ?? true,
             };
             registry.Upsert(rec, plainPassword: body.Password);
@@ -117,7 +135,7 @@ public static class WebApp
             var autoInstall = body.AutoInstall ?? true;
             var job = installs.Start(
                 label: $"register {rec.Ip}",
-                work:  async (progress, ct) => await ProbeAndInstallAsync(
+                action:  async (progress, ct) => await ProbeAndInstallAsync(
                     rec, registry, autoInstall, progress, ct));
 
             return Results.Json(new { job_id = job.JobId, device = DeviceDto.From(rec) },
@@ -131,7 +149,7 @@ public static class WebApp
             if (rec is null) return Results.NotFound();
             var job = installs.Start(
                 label: $"reinstall {rec.Ip}",
-                work:  async (progress, ct) => await ProbeAndInstallAsync(
+                action:  async (progress, ct) => await ProbeAndInstallAsync(
                     rec, registry, autoInstall: true, progress, ct));
             return Results.Json(new { job_id = job.JobId }, statusCode: 202);
         });
@@ -179,101 +197,24 @@ public static class WebApp
             return Results.Json(DeviceDto.From(rec));
         });
 
-        // Trigger and stream back the camera's built-in packet capture.
-        // Used by the run-detail "Capture pcap" button as a live-fire
-        // reference alongside an iperf3 run.  The body is streamed straight
-        // through (no memory buffering) — observed 400 MB for a 5-second
-        // capture on a busy multi-camera LAN.
-        app.MapGet("/api/devices/{id}/pcap", async (string id, int? seconds, HttpContext http,
-            ILoggerFactory lf) =>
-        {
-            var log = lf.CreateLogger("axperf.pcap");
-            var rec = registry.Get(id);
-            if (rec is null) return Results.NotFound();
-            var dur = Math.Clamp(seconds ?? 60, 5, 300);
-
-            // Inherit cancellation from the client/request only.  We deliberately
-            // do NOT impose our own CancelAfter here: the camera's debug.tgz
-            // streams while it captures and the body is observed at 1-2 MB/s
-            // over HTTPS, so a 5-second pcap can produce ~400 MB and take
-            // 3-5 minutes wall-clock.  An external deadline guarantees a tail
-            // failure.  If the user navigates away the request is aborted via
-            // http.RequestAborted naturally.
-            using var vapix = VapixClient.ForDevice(rec, registry,
-                timeout: Timeout.InfiniteTimeSpan);
-            HttpResponseMessage? resp = null;
-
-            try
-            {
-                log.LogInformation("pcap: requesting {dur}s capture from {ip}…", dur, rec.Ip);
-                resp = await vapix.CapturePcapResponseAsync(dur, http.RequestAborted);
-                log.LogInformation("pcap: camera responded {status} content-length {len}",
-                    (int)resp.StatusCode, resp.Content.Headers.ContentLength);
-                if (!resp.IsSuccessStatusCode)
-                    return Results.Json(new { error = $"HTTP {(int)resp.StatusCode}" }, statusCode: 502);
-            }
-            catch (Exception ex)
-            {
-                resp?.Dispose();
-                log.LogError(ex, "pcap: failed before response started");
-                return Results.Json(new { error = ex.Message }, statusCode: 502);
-            }
-
-            // Response is about to start — past this point we can't change
-            // status code.  Set headers, then stream until the camera ends
-            // its body.  A mid-stream camera-side close is logged but not
-            // re-thrown to the client (the partial body is what they get).
-            using (resp)
-            {
-                var name = $"axperf-pcap-{rec.Id}-{DateTime.UtcNow:yyyyMMdd-HHmmss}.tgz";
-                http.Response.ContentType =
-                    resp.Content.Headers.ContentType?.MediaType ?? "application/gzip";
-                http.Response.Headers["Content-Disposition"] =
-                    $"attachment; filename=\"{name}\"";
-                if (resp.Content.Headers.ContentLength is long len)
-                    http.Response.ContentLength = len;
-
-                long copied = 0;
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-                try
-                {
-                    await using var src = await resp.Content.ReadAsStreamAsync(http.RequestAborted);
-                    var buf = new byte[64 * 1024];
-                    while (true)
-                    {
-                        var n = await src.ReadAsync(buf, http.RequestAborted);
-                        if (n <= 0) break;
-                        await http.Response.Body.WriteAsync(buf.AsMemory(0, n), http.RequestAborted);
-                        copied += n;
-                    }
-                    log.LogInformation("pcap: streamed {bytes} bytes in {ms} ms",
-                        copied, sw.ElapsedMilliseconds);
-                }
-                catch (OperationCanceledException) when (http.RequestAborted.IsCancellationRequested)
-                {
-                    log.LogInformation("pcap: client disconnected after {bytes} bytes / {ms} ms",
-                        copied, sw.ElapsedMilliseconds);
-                }
-                catch (Exception ex)
-                {
-                    log.LogWarning(ex, "pcap: stream interrupted after {bytes} bytes / {ms} ms",
-                        copied, sw.ElapsedMilliseconds);
-                    // Body has already started; can't change status.  Best we
-                    // can do is end the response so the client sees the
-                    // partial body and the connection close.
-                }
-            }
-            return Results.Empty;
+        app.MapPost("/api/devices/{id}/pcap", (string id, int? seconds) => {
+            var device=registry.Get(id);
+            return device is null ? Results.NotFound() : Results.Json(captures.Start(device,seconds ?? 10),statusCode:202);
+        });
+        app.MapGet("/api/captures/{id}",(string id)=> captures.Get(id) is {} job ? Results.Json(job) : Results.NotFound());
+        app.MapGet("/api/captures/{id}/download",(string id)=> {
+            var job=captures.Get(id);
+            return job?.State=="done" && File.Exists(job.Path) ? Results.File(job.Path,"application/gzip",$"axperf-pcap-{job.DeviceId}-{job.Id}.tgz") : Results.NotFound();
         });
 
-        app.MapPost("/api/devices/{id}/refresh", async (string id) =>
+        app.MapPost("/api/devices/{id}/refresh", async (string id, CancellationToken ct) =>
         {
             var dev = registry.Get(id);
             if (dev is null) return Results.NotFound();
             try
             {
                 using var vapix = VapixClient.ForDevice(dev, registry);
-                var info = await vapix.GetDeviceInfoAsync();
+                var info = await vapix.GetDeviceInfoAsync(ct);
                 dev.Model    = info.ProductFullName;
                 dev.Soc      = info.Soc;
                 dev.Arch     = info.Architecture;
@@ -323,7 +264,7 @@ public static class WebApp
             customProfiles.Remove(id) ? Results.NoContent() : Results.NotFound());
 
         // ---- runs (start, status, list) -----------------------------------------------
-        app.MapPost("/api/runs", async ([FromBody] StartRunDto body) =>
+        app.MapPost("/api/runs", ([FromBody] StartRunDto body) =>
         {
             var dev = registry.Get(body.DeviceId);
             if (dev is null) return Results.NotFound(new { error = "unknown device" });
@@ -336,6 +277,8 @@ public static class WebApp
             return Results.Json(new { run_id = runId, state = "running" });
         });
 
+        app.MapGet("/api/runs/active",()=>Results.Json(runs.Active()));
+        app.MapDelete("/api/runs/{runId}",(string runId)=>runs.Cancel(runId)?Results.Accepted():Results.NotFound());
         app.MapGet("/api/runs/{runId}", (string runId) =>
         {
             var r = runs.Get(runId);
@@ -355,21 +298,20 @@ public static class WebApp
             return Results.Json(list);
         });
 
-        app.MapGet("/api/devices/{id}/history/{file}", async (string id, string file) =>
+        app.MapGet("/api/devices/{id}/history/{file}", (string id, string file) =>
         {
             var dev = registry.Get(id);
             if (dev is null) return Results.NotFound();
-            var dir = Path.Combine(AppPaths.HistoryRoot, id);
-            var path = Path.Combine(dir, Path.GetFileName(file));
+            var dir = SafeStorage.DeviceDirectory(id);
+            var path = SafeStorage.ContainedPath(dir, file);
             if (!File.Exists(path) || !path.StartsWith(dir, StringComparison.OrdinalIgnoreCase))
                 return Results.NotFound();
-            var bytes = await File.ReadAllBytesAsync(path);
-            return Results.File(bytes, "application/json", Path.GetFileName(path));
+            return Results.File(path, "application/json", Path.GetFileName(path));
         });
 
         // ---- flat run list across one or many devices ---------------------------------
         // GET /api/runs?scope=all|<deviceId>&range=14d   (range optional)
-        app.MapGet("/api/runs", async (string? scope, string? range) =>
+        app.MapGet("/api/runs", async (string? scope, string? range, int? limit, int? offset, CancellationToken ct) =>
         {
             var since = ParseRangeSince(range);
             var devices = string.IsNullOrEmpty(scope) || scope == "all"
@@ -377,16 +319,13 @@ public static class WebApp
                 : registry.Get(scope) is { } only ? new[] { only } : Array.Empty<DeviceRecord>();
 
             var rows = new List<RunListEntry>();
-            foreach (var dev in devices)
-            {
-                foreach (var path in history.ListJsonReports(dev))
-                {
-                    var written = File.GetLastWriteTimeUtc(path);
-                    if (since is { } s && written < s) continue;
-                    var rec = await history.ReadAsync(path, default);
-                    if (rec is null) continue;
-                    rows.Add(RunListEntry.From(dev, Path.GetFileNameWithoutExtension(path), rec));
-                }
+            var candidates=devices.SelectMany(dev=>history.ListJsonReports(dev).Select(path=>(dev,path)))
+                .Where(item=>since is null || File.GetLastWriteTimeUtc(item.path)>=since)
+                .OrderByDescending(item=>File.GetLastWriteTimeUtc(item.path))
+                .Skip(Math.Clamp(offset ?? 0,0,10000)).Take(Math.Clamp(limit ?? 200,1,500));
+            foreach(var (dev,path) in candidates) {
+                var record=await history.ReadSummaryAsync(path,ct);
+                if(record is not null) rows.Add(RunListEntry.From(dev,Path.GetFileNameWithoutExtension(path),record));
             }
             // newest first
             rows.Sort((a, b) => string.CompareOrdinal(b.GeneratedAt, a.GeneratedAt));
@@ -396,6 +335,7 @@ public static class WebApp
         // ---- single run by (deviceId, filename) — load detail or PATCH tag/notes -----
         app.MapGet("/api/runs/{deviceId}/{file}", async (string deviceId, string file) =>
         {
+            if (registry.Get(deviceId) is null) return Results.NotFound();
             var (path, rec) = await TryLoadRun(history, deviceId, file);
             if (rec is null) return Results.NotFound();
             // Surface the path-based id back to the client for navigation.
@@ -413,6 +353,8 @@ public static class WebApp
             string deviceId, string file,
             [FromBody] PatchRunDto body) =>
         {
+            if (registry.Get(deviceId) is null) return Results.NotFound();
+            using var editLock = SafeStorage.Acquire("edit-"+deviceId,TimeSpan.FromSeconds(5));
             var (path, rec) = await TryLoadRun(history, deviceId, file);
             if (rec is null || path is null) return Results.NotFound();
 
@@ -422,7 +364,9 @@ public static class WebApp
 
             var json = System.Text.Json.JsonSerializer.Serialize(rec,
                 new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
-            await File.WriteAllTextAsync(path, json);
+            if ((body.Tag?.Length ?? 0)>256 || (body.Notes?.Length ?? 0)>8192) return Results.BadRequest(new {error="Tag or notes too long"});
+            await SafeStorage.AtomicWriteAsync(path, json);
+            await history.WriteSummaryAsync(path,rec);
             return Results.Json(new { ok = true, tag = rec.Tag, notes = rec.Notes });
         });
 
@@ -446,7 +390,7 @@ public static class WebApp
         {
             if (string.IsNullOrWhiteSpace(s.DeviceId) || registry.Get(s.DeviceId) is null)
                 return Results.BadRequest(new { error = "unknown device_id" });
-            if (BuiltinProfiles.ById(s.ProfileId) is null)
+            if (profiles.Resolve(s.ProfileId) is null)
                 return Results.BadRequest(new { error = "unknown profile_id" });
             var saved = schedules.Upsert(s);
             return saved.LastError is null
@@ -608,7 +552,8 @@ public static class WebApp
         if (s.Length < 2) return null;
         var num = s[..^1];
         var unit = s[^1];
-        if (!int.TryParse(num, out var n) || n <= 0) return null;
+        if (!int.TryParse(num, out var n) || n <= 0 || n > 10080) throw new ArgumentException("Invalid history range");
+        if (unit == 'd' && n > 365) throw new ArgumentException("History range is limited to 365 days");
         return unit switch
         {
             'd' => DateTime.UtcNow - TimeSpan.FromDays(n),
@@ -626,12 +571,14 @@ public static class WebApp
     private static async Task<(string? Path, RunRecord? Rec)> TryLoadRun(
         RunHistoryStore history, string deviceId, string file)
     {
-        var dir = Path.Combine(AppPaths.HistoryRoot, deviceId);
+        if (!SafeStorage.IsId(deviceId)) return (null,null);
+        var dir = SafeStorage.DeviceDirectory(deviceId);
         if (!Directory.Exists(dir)) return (null, null);
-        var name = Path.GetFileName(file);
+        if (file.Contains('/') || file.Contains('\\')) return (null,null);
+        var name = file;
         if (!name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
             name += ".json";
-        var path = Path.Combine(dir, name);
+        var path = SafeStorage.ContainedPath(dir, name);
         var rooted = Path.GetFullPath(path);
         var dirRooted = Path.GetFullPath(dir);
         if (!rooted.StartsWith(dirRooted, StringComparison.OrdinalIgnoreCase) || !File.Exists(rooted))
@@ -656,7 +603,7 @@ internal sealed record DeviceDto(
 internal sealed record AddDeviceDto(
     string Ip, string Password,
     string? Username, string? FriendlyName,
-    string? Scheme, bool? TrustSelfSignedCert, bool? AutoInstall);
+    string? Scheme, bool? TrustSelfSignedCert, bool? AutoInstall, int? ManagementPort);
 
 /// <summary>
 /// Partial-edit body for an existing registered device. Any field left
@@ -671,6 +618,8 @@ internal sealed record PatchDeviceDto(
     bool?   TrustSelfSignedCert);
 
 internal sealed record StartRunDto(string DeviceId, string ProfileId);
+internal sealed record RecoveryOptions(bool Enabled);
+internal sealed record IncidentNote(string Message);
 
 internal sealed record HistoryListEntry(string File, DateTime GeneratedAt);
 
@@ -710,7 +659,7 @@ internal sealed record RunListEntry(
         double? udp = ReadBps(r, "udp_forward") ?? ReadBpsByPrefix(r, "udp_");
         double? jit = ReadDouble(r, "udp_forward", "jitter_ms") ?? ReadDoubleByPrefix(r, "udp_", "jitter_ms");
         double? loss = ReadDouble(r, "udp_forward", "lost_percent") ?? ReadDoubleByPrefix(r, "udp_", "lost_percent");
-        int?    rt  = ReadInt(r, "tcp_forward", "retransmits");
+        int?    rt  = ReadInt(r, "tcp_reverse", "retransmits");
         var err = r.Errors.FirstOrDefault();
 
         return new RunListEntry(

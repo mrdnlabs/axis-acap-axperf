@@ -10,12 +10,12 @@ namespace Axperf.Server;
 public static class AppPaths
 {
     public static string Roaming { get; } =
-        Path.Combine(
+        Environment.GetEnvironmentVariable("AXPERF_DATA_DIR") ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             "axperf");
 
     public static string Local { get; } =
-        Path.Combine(
+        Environment.GetEnvironmentVariable("AXPERF_LOCAL_DIR") ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "axperf");
 

@@ -10,7 +10,7 @@
  *   - One global runner instance (single test at a time, by design).
  *   - The main thread accepts /api/run and immediately returns 202 ACCEPTED
  *     after marking the runner as arming.
- *   - A detached worker thread fork+exec's iperf3, blocks on waitpid, then
+ *   - A joinable worker thread fork+exec's iperf3, owns its deadline/reaping, then
  *     transitions state to done/error.
  *   - /api/abort signals SIGTERM to the child, then SIGKILL after a short
  *     grace period.
@@ -23,7 +23,7 @@
 #include <sys/types.h>
 #include <time.h>
 
-#define IPERF_RESULT_BUF_SIZE (256 * 1024)  /* JSON output cap */
+#define IPERF_RESULT_BUF_SIZE (4 * 1024 * 1024)  /* excess output is drained */
 
 typedef enum {
     IPR_STATE_IDLE    = 0,
@@ -36,9 +36,8 @@ typedef enum {
 
 typedef struct {
     int     port;            /* TCP/UDP port to listen on */
-    int     duration_s;      /* test duration cap (advisory; iperf3's --one-off
-                                already exits after one test) */
-    int     bind_only_lan;   /* 1 = bind 0.0.0.0; we don't try to be clever */
+    int     duration_s;      /* test duration cap (1..600 s; watchdog adds setup grace) */
+    int     bind_only_lan;   /* reserved; data listener uses the configured test port */
 } ipr_config_t;
 
 typedef struct {
@@ -53,6 +52,7 @@ typedef struct {
     int         exit_code;        /* iperf3 process exit code, or -1 */
     int         signal;           /* terminating signal, 0 if none */
     char        error[256];       /* error message if state==ERROR */
+    char        stderr_text[2048];
 
     /* output (iperf3 -J prints one big JSON object on stdout) */
     char       *json;             /* heap-allocated, may be NULL */
@@ -69,6 +69,7 @@ void ipr_shutdown(void);
  * own struct, filled in).  Result.json is strdup'd; caller frees with
  * ipr_result_free(). */
 void ipr_snapshot(ipr_result_t *out);
+void ipr_snapshot_metadata(ipr_result_t *out);
 
 /* Free fields owned by a snapshot returned via ipr_snapshot(). */
 void ipr_result_free(ipr_result_t *r);
@@ -80,5 +81,6 @@ int ipr_start(const ipr_config_t *cfg, char *run_id_out, size_t run_id_sz);
 /* Abort the current run, if any.  Returns 0 if a run was actively aborted,
  * 1 if no run was in flight.  Always non-blocking. */
 int ipr_abort(void);
+int ipr_abort_run(const char *run_id);
 
 #endif /* AXPERF_IPERF_RUNNER_H */

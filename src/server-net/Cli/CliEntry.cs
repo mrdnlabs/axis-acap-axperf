@@ -28,19 +28,22 @@ public static class CliEntry
     public static async Task<int> RunAsync(string[] args, CancellationToken ct = default)
     {
         var settings = new SettingsStore();
-        string? camera = null, password = null, user = "root";
+        string? camera = null, password = null, user = null;
         var profile = settings.Current.DefaultProfileId;
         string? outDir = settings.Current.DefaultOutputDir;
         bool autoInstall = true;
+        int iperfPort=settings.Current.DefaultIperfPort;
 
         for (var i = 0; i < args.Length; i++)
         {
+            if (args[i] != "--no-install" && i+1>=args.Length) {Console.Error.WriteLine("Missing option value");return 1;}
             switch (args[i])
             {
                 case "-c": case "--camera":   camera   = args[++i]; break;
                 case "-u": case "--user":     user     = args[++i]; break;
                 case "-p": case "--password": password = args[++i]; break;
                 case "--profile":             profile  = args[++i]; break;
+                case "--iperf-port": if(!int.TryParse(args[++i],out iperfPort) || iperfPort<1024 || iperfPort>65535) return 1; break;
                 case "--out":                 outDir   = args[++i]; break;
                 case "--no-install":          autoInstall = false; break;
                 default:
@@ -63,12 +66,12 @@ public static class CliEntry
         var rec = existing ?? new DeviceRecord
         {
             Ip            = camera,
-            Username      = user,
+            Username      = user ?? "root",
             FriendlyName  = camera,
             Scheme        = "https",
             TrustSelfSignedCert = true,
         };
-        rec.Username = user;  // honor an explicit --user
+        rec.Username = user ?? rec.Username;  // honor an explicit --user
         registry.Upsert(rec, plainPassword: password);
 
         try
@@ -110,7 +113,7 @@ public static class CliEntry
         var history = new RunHistoryStore();
         var runner  = new ProfileRunner(registry, history);
         var record  = await runner.RunAsync(rec, prof,
-            iperfPort: settings.Current.DefaultIperfPort,
+            iperfPort: iperfPort,
             progress: new Progress<string>(s => Console.WriteLine($"[axperf] {s}")),
             ct: ct);
 
@@ -120,7 +123,7 @@ public static class CliEntry
             try
             {
                 Directory.CreateDirectory(outDir);
-                var src = history.ListJsonReports(rec).FirstOrDefault();
+                var src = record.JsonPath;
                 if (src is not null)
                 {
                     var name = Path.GetFileName(src);
