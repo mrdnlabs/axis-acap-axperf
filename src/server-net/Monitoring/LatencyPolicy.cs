@@ -1,9 +1,23 @@
 namespace Axperf.Server.Monitoring;
 
-public sealed record ClockEstimate(double OffsetMs, double UncertaintyMs, DateTimeOffset MeasuredAt)
+public sealed record ClockEstimate(double OffsetMs, double UncertaintyMs, DateTimeOffset MeasuredAt, string Source = "acap")
 {
     // Offset is source clock minus observer clock.
     public double AgeMs(DateTimeOffset source, DateTimeOffset observed) => (observed - source).TotalMilliseconds + OffsetMs;
+
+    /// <summary>Base allowance for the observer's own NTP error when only the device's NTP state is known.</summary>
+    public const double NtpObserverAllowanceMs = 50;
+
+    /// <summary>
+    /// Fallback when the axperf ACAP clock is unavailable: assume device and observer both follow NTP
+    /// (offset 0) and widen the uncertainty by the device's own reported NTP offset. Null when the
+    /// device is not synchronized or reports nonsense; the policy treats > 250 ms as unknown anyway.
+    /// </summary>
+    public static ClockEstimate? FromDeviceNtp(bool synced, double? deviceOffsetSeconds, DateTimeOffset now)
+    {
+        if (!synced || deviceOffsetSeconds is not { } offset || !double.IsFinite(offset) || Math.Abs(offset) > 3600) return null;
+        return new(0, Math.Abs(offset) * 1000 + NtpObserverAllowanceMs, now, "ntp_assumed");
+    }
 }
 public sealed record AgeReading(DateTimeOffset ObservedAt, double? AgeMs, double? UncertaintyMs, string State, string Method, string Scope, string? Reason = null);
 

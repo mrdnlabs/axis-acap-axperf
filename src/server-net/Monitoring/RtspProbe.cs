@@ -21,32 +21,50 @@ public sealed class RtspProbe(DeviceRecord device, string password, MonitorOptio
         if (options.UseTls) { var ssl = new SslStream(stream, false, (_, _, _, errors) => device.TrustSelfSignedCert || errors == SslPolicyErrors.None); await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = device.Ip }, deadline.Token); stream = ssl; }
         aggregate = new UriBuilder(options.UseTls ? "rtsps" : "rtsp", device.Ip, options.RtspPort, "/axis-media/media.amp")
         {
-            Query = $"videocodec=h264&audio=0&fps={options.Fps}&resolution={options.Resolution}&onvifreplayext={(options.Method == "rtcp" ? 0 : 1)}"
+            Query = options.ProbeQuery()
         }.Uri;
         var describe = await RequestAsync("DESCRIBE", aggregate, "Accept: application/sdp\r\n", deadline.Token);
-        var lines = Encoding.UTF8.GetString(describe.Body).Replace("\r", "").Split('\n');
-        bool video = false; string? control = null; int rate = 90000;
-        foreach (var line in lines)
-        {
-            if (line.StartsWith("m=")) { if (video && control is not null) break; video = line.StartsWith("m=video "); }
-            if (video && line.StartsWith("a=control:")) control = line[10..].Trim();
-            if (video && line.StartsWith("a=rtpmap:") && line.Contains("H264/", StringComparison.OrdinalIgnoreCase) && int.TryParse(line.Split('/').Last(), out var parsed)) rate = parsed;
-        }
+        var (control, rate, audioControl) = ParseSdp(Encoding.UTF8.GetString(describe.Body));
         if (control is null || rate is < 1 or > 1000000) throw new InvalidDataException("RTSP video track unavailable");
         var baseUri = describe.Headers.TryGetValue("Content-Base", out var root) ? new Uri(root) : new Uri(aggregate.GetLeftPart(UriPartial.Path) + "/");
-        var track = Uri.TryCreate(control, UriKind.Absolute, out var absolute) ? absolute : new Uri(baseUri, control);
-        if (track.Host != aggregate.Host || (track.Port<0?options.RtspPort:track.Port) != aggregate.Port || track.Scheme != aggregate.Scheme) throw new InvalidDataException("RTSP track points outside this device");
+        var track = Track(baseUri, control);
         var setup = await RequestAsync("SETUP", track, "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n", deadline.Token);
         if (!setup.Headers.TryGetValue("Session", out var sid)) throw new InvalidDataException("RTSP session id missing");
         session = sid.Split(';')[0];
         if (session.Length > 256 || session.Any(c => c < ' ' || c == '\u007f')) throw new InvalidDataException("Invalid RTSP session id");
+        // Production streams usually carry audio; subscribing makes the device send exactly that load.
+        // Audio packets arrive on interleaved channels 2-3 and are counted but not timed.
+        if (options.Audio && audioControl is not null) await RequestAsync("SETUP", Track(baseUri, audioControl), "Transport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n", deadline.Token);
         await RequestAsync("PLAY", aggregate, "", deadline.Token);
         return rate;
+    }
+    private Uri Track(Uri baseUri, string control)
+    {
+        var track = Uri.TryCreate(control, UriKind.Absolute, out var absolute) ? absolute : new Uri(baseUri, control);
+        if (track.Host != aggregate!.Host || (track.Port<0?options.RtspPort:track.Port) != aggregate.Port || track.Scheme != aggregate.Scheme) throw new InvalidDataException("RTSP track points outside this device");
+        return track;
+    }
+    /// <summary>Video control + clock rate (H.264/H.265) and the first audio track's control, if any.</summary>
+    public static (string? VideoControl, int Rate, string? AudioControl) ParseSdp(string sdp)
+    {
+        string? media = null, video = null, audio = null; int rate = 90000; int videoSections = 0;
+        foreach (var line in sdp.Replace("\r", "").Split('\n'))
+        {
+            if (line.StartsWith("m=")) { media = line.StartsWith("m=video ") ? "video" : line.StartsWith("m=audio ") ? "audio" : "other"; if (media == "video") videoSections++; continue; }
+            if (line.StartsWith("a=control:"))
+            {
+                var c = line[10..].Trim();
+                if (media == "video" && video is null) video = c;
+                else if (media == "audio" && audio is null) audio = c;
+            }
+            if (media == "video" && videoSections == 1 && line.StartsWith("a=rtpmap:") && (line.Contains("H264/", StringComparison.OrdinalIgnoreCase) || line.Contains("H265/", StringComparison.OrdinalIgnoreCase)) && int.TryParse(line.Split('/').Last(), out var parsed)) rate = parsed;
+        }
+        return (video, rate, audio);
     }
     private async Task SendAsync(string method, Uri uri, string extra, CancellationToken ct)
     {
         var auth = challenge is null ? "" : "Authorization: " + RtspAuthentication.Digest(challenge, device.Username, password, method, uri.AbsoluteUri, ++nonceCount) + "\r\n";
-        var text = $"{method} {uri.AbsoluteUri} RTSP/1.0\r\nCSeq: {++cseq}\r\nUser-Agent: axperf/0.4\r\n" + auth + (session is null ? "" : $"Session: {session}\r\n") + extra + "\r\n";
+        var text = $"{method} {uri.AbsoluteUri} RTSP/1.0\r\nCSeq: {++cseq}\r\nUser-Agent: axperf/0.5\r\n" + auth + (session is null ? "" : $"Session: {session}\r\n") + extra + "\r\n";
         await stream!.WriteAsync(Encoding.UTF8.GetBytes(text), ct);
     }
     private async Task<RtspMessage> RequestAsync(string method, Uri uri, string extra, CancellationToken ct)

@@ -1651,3 +1651,7 @@ body {
 .monitor-chart { display:block;width:100%;height:110px;margin:12px 0; }
 .monitor-card details { font-size:12px;line-height:1.7;overflow-wrap:anywhere; }
 .monitor-card pre { max-height:180px;overflow:auto;white-space:pre-wrap; }
+.monitor-form [hidden] { display:none !important; }
+.monitor-connections { width:100%;border-collapse:collapse;font-family:var(--font-mono);font-size:11px;margin:4px 0 12px; }
+.monitor-connections th,.monitor-connections td { text-align:left;padding:3px 8px;border-bottom:1px solid var(--rule); }
+.monitor-connections th { color:var(--fg-2,#999);font-weight:400; }
