@@ -82,7 +82,12 @@ public sealed class OverlayReader
 {
     public const int NW = 12, NH = 20;
     public int Threshold { get; init; } = 140;
-    public double LowConfidence { get; init; } = 0.03;
+    /// <summary>Worst acceptable per-digit template distance. Small renderings (a ~20 px high overlay in a browser
+    /// tile) land around 0.05–0.08 for correct reads; non-overlay text lands well above 0.15.</summary>
+    public double LowConfidence { get; init; } = 0.12;
+    /// <summary>Each digit's best match must be at most this fraction of the best match of any other digit,
+    /// so a loose absolute limit can't accept an ambiguous glyph.</summary>
+    public double MaxAmbiguity { get; init; } = 0.6;
     private readonly List<(char Label, float[] V)> templates = new();
     public int TemplateCount => templates.Count;
 
@@ -157,11 +162,15 @@ public sealed class OverlayReader
 
     private static float Dist(float[] a, float[] b) { float s = 0; for (int i = 0; i < a.Length; i++) { var d = a[i] - b[i]; s += d * d; } return s / a.Length; }
 
-    private char Classify(float[] v, out float best)
+    private char Classify(float[] v, out float best, out float otherBest)
     {
-        best = float.MaxValue; char bc = '?';
-        foreach (var (label, t) in templates) { var d = Dist(v, t); if (d < best) { best = d; bc = label; } }
-        return bc;
+        // best distance per digit label (several templates per digit)
+        Span<float> perLabel = stackalloc float[10]; perLabel.Fill(float.MaxValue);
+        foreach (var (label, t) in templates) { var d = Dist(v, t); var i = label - '0'; if (d < perLabel[i]) perLabel[i] = d; }
+        int bi = 0; for (int i = 1; i < 10; i++) if (perLabel[i] < perLabel[bi]) bi = i;
+        best = perLabel[bi]; otherBest = float.MaxValue;
+        for (int i = 0; i < 10; i++) if (i != bi && perLabel[i] < otherBest) otherBest = perLabel[i];
+        return (char)('0' + bi);
     }
 
     /// <summary>Reads "HH:MM:SS.ff". Null when the layout doesn't match. Worst = worst per-digit distance (lower is better).</summary>
@@ -178,7 +187,8 @@ public sealed class OverlayReader
         {
             if (i is 2 or 5) { chars[i] = ':'; continue; }
             if (i == 8) { chars[i] = '.'; continue; }
-            chars[i] = Classify(gs[i].V, out var d); if (d > worst) worst = d;
+            chars[i] = Classify(gs[i].V, out var d, out var other); if (d > worst) worst = d;
+            if (d > other * MaxAmbiguity) return null; // two digits fit about equally well: not a trustworthy read
         }
         var text = new string(chars);
         return TimeSpan.TryParseExact(text, @"hh\:mm\:ss\.ff", CultureInfo.InvariantCulture, out _) ? text : null;

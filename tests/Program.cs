@@ -142,6 +142,10 @@ Check(timedOut && watch.Elapsed<TimeSpan.FromSeconds(8),"Windows child deadline 
     var bar = Axperf.Server.Monitoring.Screen.GrayImage.ReadPgm(File.ReadAllBytes(Path.Combine(fx, "overlay_bar_212051.pgm")));
     Check(reader.TemplateCount >= 10 && reader.Read(clean, out var w1) == "16:59:03.73" && w1 <= reader.LowConfidence, "reads a real ACS overlay crop");
     Check(reader.Read(bar, out var w2) == "21:20:51.32" && w2 <= reader.LowConfidence, "ignores another window's edge across the crop");
+    var web = Axperf.Server.Monitoring.Screen.GrayImage.ReadPgm(File.ReadAllBytes(Path.Combine(fx, "overlay_web_05523483.pgm")));
+    var desk = Axperf.Server.Monitoring.Screen.GrayImage.ReadPgm(File.ReadAllBytes(Path.Combine(fx, "overlay_desk_05523457.pgm")));
+    Check(reader.Read(web, out var w3) == "05:52:34.83" && w3 <= reader.LowConfidence, "reads a small (95x21) ACS web-client overlay");
+    Check(reader.Read(desk, out var w4) == "05:52:34.57" && w4 <= reader.LowConfidence, "reads a desktop overlay that matches less tightly");
     var blank = new Axperf.Server.Monitoring.Screen.GrayImage(280, 52, new byte[280 * 52]);
     Check(reader.Read(blank, out _) is null, "empty box is not a reading");
 

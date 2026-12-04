@@ -31,7 +31,7 @@ Probe timing compares source timestamps with a precise authenticated camera cloc
 
 1. On the device, add a text overlay with the modifier `%H:%M:%S.%f` (white text on a black background, any position, size large enough to be ≥ ~30 px tall on screen). Dynamic overlay API example: `dynamicoverlay.cgi` method `addText` with `text`, `textColor: white`, `textBGColor: black`. The overlay is visible to every viewer and in recordings.
 2. Open the live view on the PC running axperf (it must run in that interactive desktop session), unobstructed.
-3. Choose **Screen**, select **Locate overlay** (or leave the region empty for automatic), and start. The located box is shown on the card; unreadable crops are saved (rate-limited) into the session folder and included in the evidence export.
+3. Choose **Screen**, select **Locate overlay** (or leave the region empty for automatic), and start. The located box is shown on the card; unreadable crops are saved (rate-limited) into the session folder and included in the evidence export. Small renderings work, for example a 95×21 px overlay in an ACS web-client tile. Keep the live view uncovered. axperf opens its own UI in the default browser when it starts, which can cover a browser-based viewer, so start it with `--no-browser` on a PC that measures a web client.
 
 Readings are checked for consistency with elapsed display time, so a misread during a reconnect screen is discarded; a genuine jump (the delay collapsing after a reconnect) is accepted once the next reading confirms it.
 
